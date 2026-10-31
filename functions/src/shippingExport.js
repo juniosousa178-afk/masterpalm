@@ -1084,7 +1084,10 @@ export async function exportShippingOrder({
 
   const { secrets, publicFretes } = await readStoreShippingConfig(db, collectionLojas, storeId);
   const manualResolution = resolution === SHIPPING_EXPORT_RESOLUTION.ALREADY_IN_CART;
-  if (!manualResolution && !isAutoExportEnabled(secrets, provider)) {
+  // A flag liga só os gatilhos automáticos; o retry do lojista é autorizado pelo callable
+  // (admin da loja + ledger failed/incerto) e não depende dela.
+  const merchantRetry = trigger === SHIPPING_EXPORT_TRIGGER.MERCHANT_RETRY;
+  if (!manualResolution && !merchantRetry && !isAutoExportEnabled(secrets, provider)) {
     emitShippingExportLog({ provider, storeId, orderId, trigger, status: "skipped", reason: "feature_disabled" });
     return { skipped: true, reason: "feature_disabled" };
   }

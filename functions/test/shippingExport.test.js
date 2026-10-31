@@ -760,6 +760,67 @@ describe("resultado incerto, retry e idempotência", () => {
     assert.equal(exportDoc(db).attempts, 2);
   });
 
+  const secretsPath = `lojas/${STORE_A}/config/fretes_secrets`;
+  const turnFlagOff = (db) => {
+    const s = db.docs.get(secretsPath);
+    db.docs.set(secretsPath, { ...s, automation: { ...s.automation, shippingAutoExportMelhorEnvio: false } });
+  };
+  async function seedFailedThenFlagOff() {
+    const db = newDb({ ...storeDocs(), ...marker() });
+    await runPaid({ db, fetchImpl: makeFetch({ post: { status: 422, body: {} } }) });
+    assert.equal(exportDoc(db).status, SHIPPING_EXPORT_STATUS.FAILED);
+    turnFlagOff(db);
+    return db;
+  }
+
+  it("flag desligada: retry do lojista de falha definitiva faz exatamente um POST e não liga a flag", async () => {
+    const db = await seedFailedThenFlagOff();
+    const fetchImpl = makeFetch();
+    const res = await retryCallable(db, fetchImpl);
+    assert.equal(res.ok, true);
+    assert.equal(res.status, SHIPPING_EXPORT_STATUS.EXPORTED);
+    assert.equal(fetchImpl.posts().length, 1);
+    assert.equal(exportDoc(db).attempts, 2);
+    assert.equal(exportDoc(db).trigger, SHIPPING_EXPORT_TRIGGER.MERCHANT_RETRY);
+    assert.equal(db.docs.get(secretsPath).automation.shippingAutoExportMelhorEnvio, false);
+    const again = makeFetch();
+    await assert.rejects(retryCallable(db, again), (e) => e.details?.code === "SHIPPING_EXPORT_NOT_RETRYABLE");
+    assert.equal(again.calls.length, 0);
+  });
+
+  it("flag desligada: gatilhos automáticos continuam sem exportar", async () => {
+    const db = await seedFailedThenFlagOff();
+    const fetchImpl = makeFetch();
+    assert.equal((await runPaid({ db, fetchImpl })).reason, "feature_disabled");
+    const confirmed = await exportShippingOrder({
+      db, collectionLojas: "lojas", storeId: STORE_A, orderId: ORDER, order: orderDoc(db),
+      orderCreateTimeMs: CREATED_AFTER, trigger: SHIPPING_EXPORT_TRIGGER.MERCHANT_CONFIRMED, fetchImpl,
+    });
+    assert.equal(confirmed.reason, "feature_disabled");
+    assert.equal(fetchImpl.calls.length, 0);
+    assert.equal(exportDoc(db).attempts, 1);
+  });
+
+  it("flag desligada: pedido nunca exportado não pode ser enviado pelo retry", async () => {
+    const db = newDb({ ...storeDocs({ flag: false }), ...marker() });
+    db.docs.set(`lojas/${STORE_A}/pre_pedidos/${ORDER}`, paidAfter(order()));
+    const fetchImpl = makeFetch();
+    await assert.rejects(retryCallable(db, fetchImpl), (e) => e.details?.code === "SHIPPING_EXPORT_NOT_RETRYABLE");
+    assert.equal(fetchImpl.calls.length, 0);
+    assert.equal(exportDoc(db), undefined);
+  });
+
+  it("flag desligada: remetente ambíguo continua bloqueado antes do POST", async () => {
+    const db = await seedFailedThenFlagOff();
+    const s = db.docs.get(secretsPath);
+    db.docs.set(secretsPath, { ...s, sender: { ...s.sender, document: "52998224725", companyDocument: "11222333000181", personType: undefined } });
+    const fetchImpl = makeFetch();
+    const res = await retryCallable(db, fetchImpl);
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, SHIPPING_EXPORT_ERROR.SENDER_IDENTITY_AMBIGUOUS);
+    assert.equal(fetchImpl.calls.length, 0);
+  });
+
   it("já exportado → retry recusado e nenhuma chamada", async () => {
     const db = newDb({ ...storeDocs(), ...marker() });
     await runPaid({ db, fetchImpl: makeFetch() });
