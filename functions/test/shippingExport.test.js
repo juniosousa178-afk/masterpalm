@@ -29,6 +29,9 @@ import {
   authorizeMerchantConfirmation,
   createShippingExportHandlers,
   sanitizeProductName,
+  summarizeProviderValidationError,
+  validateMelhorEnvioCartRequest,
+  MASTERPALM_ADDRESS_MIN_LENGTH,
 } from "../src/shippingExport.js";
 import { SHIPPING_QUOTE_ERROR, SHIPPING_QUOTE_RETENTION_MS } from "../src/shippingQuoteReceipt.js";
 import { makeDb } from "./shippingMemoryDb.js";
@@ -922,5 +925,275 @@ describe("callables do lojista", () => {
       );
     }
     assert.equal(fetchImpl.posts().length, 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Melhor Envio — 422 seguro e checagem do carrinho antes do POST
+// ---------------------------------------------------------------------------
+
+const PII = ["Maria", "Cliente", "98765432100", "20040020", "Rio Branco", "11977776666", "maria@example.com", "12345678000190"];
+const assertNoPii = (value, label) => {
+  const s = JSON.stringify(value ?? null);
+  for (const forbidden of [...PII, TOKEN_A]) assert.ok(!s.includes(forbidden), `${label} contém ${forbidden}`);
+};
+
+function meBody({ o = order(), sender = SENDER } = {}) {
+  const quote = {
+    provider: "melhor_envio", shippingQuoteId: QUOTE_ID, serviceId: "4", serviceName: "SEDEX",
+    carrierName: "Correios", quotedPrice: 15, chargedPrice: 15, deadlineDays: 3,
+    insuranceValue: 150, providerPackage: ME_PACKAGE,
+  };
+  const built = buildShippingOrder({ order: o, storeId: STORE_A, orderId: ORDER, provider: "melhor_envio", sender, quote });
+  assert.equal(built.ok, true);
+  return buildMelhorEnvioCartRequest(built.shippingOrder);
+}
+
+describe("Melhor Envio — resposta 422 segura", () => {
+  const fieldErrors = {
+    message: "The given data was invalid.",
+    errors: {
+      "to.address": ["O campo to.address (Rio Branco) é inválido."],
+      "to.document": ["CPF 98765432100 inválido para Maria Cliente."],
+    },
+  };
+
+  it("422 com erros por campo: guarda só caminhos, contagem e classe", async () => {
+    const db = newDb({ ...storeDocs(), ...marker() });
+    const res = await runPaid({ db, fetchImpl: makeFetch({ post: { status: 422, body: fieldErrors } }) });
+    assert.equal(res.status, SHIPPING_EXPORT_STATUS.FAILED);
+    assert.equal(res.lastErrorCode, SHIPPING_EXPORT_ERROR.PROVIDER_VALIDATION_FAILED);
+    const details = exportDoc(db).lastErrorDetails;
+    assert.deepEqual(details, {
+      source: "provider",
+      httpStatus: 422,
+      providerErrorCode: null,
+      fieldPaths: ["to.address", "to.document"],
+      errorCount: 2,
+      errorClass: "field_validation",
+      providerMessageClass: "fields",
+    });
+    assertNoPii(exportDoc(db), "ledger");
+    assertNoPii(orderDoc(db).shipping, "pedido.shipping");
+    assert.equal(orderDoc(db).shipping.export.lastErrorDetails, undefined, "detalhes só no ledger");
+  });
+
+  it("formato documentado {error: {volumes: [[...]]}} vira caminho 'volumes'", () => {
+    const s = summarizeProviderValidationError(422, JSON.stringify({
+      error: { volumes: [["Peso do pacote 1 não informado", "Altura do pacote 1 não informada"]] },
+    }));
+    assert.deepEqual(s.fieldPaths, ["volumes"]);
+    assert.equal(s.errorCount, 2);
+    assert.equal(s.errorClass, "field_validation");
+  });
+
+  it("caminhos indexados e aninhados são aceitos; chaves com dados pessoais são descartadas", () => {
+    const s = summarizeProviderValidationError(422, JSON.stringify({
+      code: "VALIDATION_ERROR",
+      errors: {
+        "products.0.unitary_value": ["x"],
+        "options.invoice.key": ["x"],
+        from: { state_register: ["x"] },
+        "Maria Cliente": ["x"],
+        "98765432100": ["x"],
+        "to.maria@example.com": ["x"],
+        "to.12345678": ["x"],
+      },
+    }));
+    assert.deepEqual(s.fieldPaths, ["from.state_register", "options.invoice.key", "products.0.unitary_value"]);
+    assert.equal(s.providerErrorCode, "VALIDATION_ERROR");
+    assert.equal(s.errorCount, 7, "conta todos os erros, mesmo os de caminho descartado");
+    assertNoPii(s, "resumo");
+  });
+
+  it("422 genérico (sem campos estruturados): só o código e classe genérica", async () => {
+    for (const body of ['{"error":"Houve um erro ao salvar Maria Cliente."}', "<html>erro</html>", { message: "Erro em Rio Branco" }]) {
+      const db = newDb({ ...storeDocs(), ...marker() });
+      const res = await runPaid({ db, fetchImpl: makeFetch({ post: { status: 422, body } }) });
+      assert.equal(res.lastErrorCode, SHIPPING_EXPORT_ERROR.PROVIDER_VALIDATION_FAILED);
+      const d = exportDoc(db).lastErrorDetails;
+      assert.equal(d.errorClass, "generic");
+      assert.equal(d.providerMessageClass, "generic");
+      assert.deepEqual(d.fieldPaths, []);
+      assert.equal(d.httpStatus, 422);
+      assertNoPii(exportDoc(db), "ledger");
+    }
+  });
+
+  it("código do provedor inseguro não é guardado", () => {
+    assert.equal(summarizeProviderValidationError(422, '{"code":"maria@example.com","errors":{}}').providerErrorCode, null);
+    assert.equal(summarizeProviderValidationError(422, '{"code":"98765432100"}').providerErrorCode, null);
+  });
+
+  it("outros status não guardam detalhes; log tem só caminhos, sem PII nem token", async () => {
+    const db = newDb({ ...storeDocs(), ...marker() });
+    await runPaid({ db, fetchImpl: makeFetch({ post: { status: 401, body: fieldErrors } }) });
+    assert.equal(exportDoc(db).lastErrorDetails, null);
+
+    const lines = [];
+    const orig = console.log;
+    console.log = (...a) => lines.push(a.join(" "));
+    try {
+      const db2 = newDb({ ...storeDocs(), ...marker() });
+      await runPaid({ db: db2, fetchImpl: makeFetch({ post: { status: 422, body: fieldErrors } }) });
+    } finally {
+      console.log = orig;
+    }
+    const out = lines.join("\n");
+    assert.match(out, /"rejectedFields":\["to\.address","to\.document"\]/);
+    assert.match(out, /"errorCount":2/);
+    for (const forbidden of [...PII, TOKEN_A, STORE_A, ORDER, "Rio Branco", "inválido"]) {
+      assert.ok(!out.includes(forbidden), `log contém ${forbidden}`);
+    }
+  });
+
+  it("export bem-sucedido após falha limpa os detalhes", async () => {
+    const db = newDb({ ...storeDocs(), ...marker() });
+    await runPaid({ db, fetchImpl: makeFetch({ post: { status: 422, body: fieldErrors } }) });
+    assert.ok(exportDoc(db).lastErrorDetails);
+    await retryCallable(db, makeFetch());
+    assert.equal(exportDoc(db).status, SHIPPING_EXPORT_STATUS.EXPORTED);
+    assert.equal(exportDoc(db).lastErrorDetails, null);
+  });
+});
+
+describe("Melhor Envio — checagem do carrinho antes do POST", () => {
+  it("payload padrão (declaração de conteúdo) passa", () => {
+    assert.deepEqual(validateMelhorEnvioCartRequest(meBody()), { ok: true });
+  });
+
+  it("não comercial: invoice presente ou IE preenchida (≠ ISENTO) viola o contrato", () => {
+    const withInvoice = meBody();
+    withInvoice.options.invoice = { key: "1".repeat(44) };
+    assert.deepEqual(validateMelhorEnvioCartRequest(withInvoice).fieldPaths, ["options.invoice"]);
+    const withIe = meBody();
+    withIe.from.state_register = "123456789";
+    const r = validateMelhorEnvioCartRequest(withIe);
+    assert.equal(r.rule, "provider_contract");
+    assert.equal(r.code, SHIPPING_EXPORT_ERROR.SENDER_DATA_REQUIRED);
+    assert.deepEqual(r.fieldPaths, ["from.state_register"]);
+    const isento = meBody();
+    isento.from.state_register = "ISENTO";
+    assert.equal(validateMelhorEnvioCartRequest(isento).ok, true);
+  });
+
+  it("comercial: chave da NF (44 dígitos) e IE obrigatórias", () => {
+    const nf = meBody({
+      o: order("melhor_envio", { notaFiscal: { chave: "1".repeat(44) } }),
+      sender: { ...SENDER, shippingDocument: "nota_fiscal", stateRegister: "123456789" },
+    });
+    assert.equal(nf.options.non_commercial, false);
+    assert.equal(validateMelhorEnvioCartRequest(nf).ok, true);
+    const semChave = structuredClone(nf);
+    delete semChave.options.invoice;
+    assert.deepEqual(validateMelhorEnvioCartRequest(semChave).fieldPaths, ["options.invoice.key"]);
+    const semIe = structuredClone(nf);
+    semIe.from.state_register = "ISENTO";
+    assert.deepEqual(validateMelhorEnvioCartRequest(semIe).fieldPaths, ["from.state_register"]);
+  });
+
+  it("products obrigatório e completo (DC-e)", () => {
+    const empty = meBody();
+    empty.products = [];
+    assert.deepEqual(validateMelhorEnvioCartRequest(empty).fieldPaths, ["products"]);
+    const bad = meBody();
+    bad.products[0] = { name: " ", quantity: "0", unitary_value: "abc" };
+    const r = validateMelhorEnvioCartRequest(bad);
+    assert.equal(r.code, SHIPPING_EXPORT_ERROR.PROVIDER_PAYLOAD_INVALID);
+    assert.deepEqual(r.fieldPaths, ["products.0.name", "products.0.quantity", "products.0.unitary_value"]);
+  });
+
+  it("volumes: dimensões inteiras, peso > 0 e volume único nos Correios", () => {
+    const b = meBody();
+    b.volumes = [{ height: 1.5, width: 20, length: 30, weight: 0 }];
+    assert.deepEqual(validateMelhorEnvioCartRequest(b).fieldPaths, ["volumes.0.height", "volumes.0.weight"]);
+    const multi = meBody();
+    multi.service = 17;
+    multi.volumes = [ME_PACKAGE, ME_PACKAGE].map((p) => ({ height: p.height, width: p.width, length: p.length, weight: p.weight }));
+    assert.deepEqual(validateMelhorEnvioCartRequest(multi).fieldPaths, ["volumes"]);
+  });
+
+  it("campos obrigatórios de remetente/destinatário e documento PF/PJ", () => {
+    const b = meBody();
+    delete b.to.district;
+    b.to.document = undefined;
+    const r = validateMelhorEnvioCartRequest(b);
+    assert.equal(r.code, SHIPPING_EXPORT_ERROR.RECIPIENT_DATA_INCOMPLETE);
+    assert.deepEqual(r.fieldPaths, ["to.district", "to.document"]);
+    const cep = meBody();
+    cep.to.postal_code = "2004";
+    assert.deepEqual(validateMelhorEnvioCartRequest(cep).fieldPaths, ["to.postal_code"]);
+  });
+
+  it("endereço curto é regra interna do MasterPalm (não do provedor)", () => {
+    assert.deepEqual(MASTERPALM_ADDRESS_MIN_LENGTH, { address: 3, district: 2, city: 2 });
+    const b = meBody();
+    b.to.address = "R";
+    const r = validateMelhorEnvioCartRequest(b);
+    assert.equal(r.rule, "masterpalm_quality");
+    assert.equal(r.code, SHIPPING_EXPORT_ERROR.RECIPIENT_ADDRESS_INVALID);
+    assert.deepEqual(r.fieldPaths, ["to.address"]);
+    b.to.address = "Rua";
+    assert.equal(validateMelhorEnvioCartRequest(b).ok, true);
+  });
+
+  it("endereço inválido falha antes do POST, sem PII, e só o fluxo autorizado tenta de novo", async () => {
+    const shortStreet = order();
+    shortStreet.cliente.endereco.rua = "R";
+    const db = newDb({ ...storeDocs(), ...marker() });
+    const first = makeFetch();
+    const res = await runPaid({ db, fetchImpl: first, o: shortStreet });
+    assert.equal(res.status, SHIPPING_EXPORT_STATUS.FAILED);
+    assert.equal(res.lastErrorCode, SHIPPING_EXPORT_ERROR.RECIPIENT_ADDRESS_INVALID);
+    assert.equal(first.calls.length, 0, "nenhum POST");
+    assert.deepEqual(exportDoc(db).lastErrorDetails, {
+      source: "preflight", rule: "masterpalm_quality", fieldPaths: ["to.address"], errorCount: 1, errorClass: "masterpalm_quality",
+    });
+    assertNoPii(exportDoc(db), "ledger");
+
+    const auto = makeFetch();
+    await runPaid({ db, fetchImpl: auto, o: shortStreet });
+    assert.equal(auto.calls.length, 0, "gatilho automático não repete");
+    const outsider = makeFetch();
+    await assert.rejects(
+      handlers(db, { allowed: false, data: { lojaId: STORE_A, orderId: ORDER }, fetchImpl: outsider }).retryShippingExport(),
+      (e) => e.code === "permission-denied",
+    );
+    assert.equal(outsider.calls.length, 0);
+  });
+
+  it("retry lê o endereço atual do pedido: rua corrigida (mesmo CEP) vai no novo POST", async () => {
+    const shortStreet = order();
+    shortStreet.cliente.endereco.rua = "R";
+    const db = newDb({ ...storeDocs(), ...marker() });
+    await runPaid({ db, fetchImpl: makeFetch(), o: shortStreet });
+    const fixed = orderDoc(db);
+    db.docs.set(`lojas/${STORE_A}/pre_pedidos/${ORDER}`, {
+      ...fixed, cliente: { ...fixed.cliente, endereco: { ...fixed.cliente.endereco, rua: "Av Rio Branco" } },
+    });
+    const fetchImpl = makeFetch();
+    const res = await retryCallable(db, fetchImpl);
+    assert.equal(res.status, SHIPPING_EXPORT_STATUS.EXPORTED);
+    const posts = fetchImpl.posts();
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].body.to.address, "Av Rio Branco");
+    assert.deepEqual(posts[0].body.volumes, [ME_PACKAGE], "pacote vem do recibo da cotação");
+    assert.equal(posts[0].body.service, 4, "serviço vem do recibo da cotação");
+    assert.equal(exportDoc(db).attempts, 2);
+  });
+
+  it("retry com CEP trocado no pedido falha pelo recibo, sem POST", async () => {
+    const shortStreet = order();
+    shortStreet.cliente.endereco.rua = "R";
+    const db = newDb({ ...storeDocs(), ...marker() });
+    await runPaid({ db, fetchImpl: makeFetch(), o: shortStreet });
+    const cur = orderDoc(db);
+    db.docs.set(`lojas/${STORE_A}/pre_pedidos/${ORDER}`, {
+      ...cur, cliente: { ...cur.cliente, endereco: { ...cur.cliente.endereco, rua: "Rua Nova", cep: "01001000" } },
+    });
+    const fetchImpl = makeFetch();
+    const res = await retryCallable(db, fetchImpl);
+    assert.equal(res.errorCode, SHIPPING_QUOTE_ERROR.DESTINATION_MISMATCH);
+    assert.equal(fetchImpl.calls.length, 0);
   });
 });

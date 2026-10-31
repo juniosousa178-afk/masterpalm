@@ -69,6 +69,8 @@ export const SHIPPING_EXPORT_ERROR = {
   SHIPPING_DOCUMENT_DATA_REQUIRED: "SHIPPING_DOCUMENT_DATA_REQUIRED",
   SENDER_DATA_REQUIRED: "SENDER_DATA_REQUIRED",
   RECIPIENT_DATA_INCOMPLETE: "RECIPIENT_DATA_INCOMPLETE",
+  RECIPIENT_ADDRESS_INVALID: "RECIPIENT_ADDRESS_INVALID",
+  PROVIDER_PAYLOAD_INVALID: "PROVIDER_PAYLOAD_INVALID",
   PROVIDER_AUTH_FAILED: "PROVIDER_AUTH_FAILED",
   PROVIDER_VALIDATION_FAILED: "PROVIDER_VALIDATION_FAILED",
   PROVIDER_RATE_LIMITED: "PROVIDER_RATE_LIMITED",
@@ -152,6 +154,9 @@ export function emitShippingExportLog(fields) {
     errorCode: fields.errorCode ?? null,
     trigger: fields.trigger ?? null,
     reason: fields.reason ?? null,
+    errorClass: fields.errorDetails?.errorClass ?? null,
+    rejectedFields: fields.errorDetails?.fieldPaths ?? null,
+    errorCount: fields.errorDetails?.errorCount ?? null,
   };
   console.log(JSON.stringify(entry));
 }
@@ -497,6 +502,164 @@ export function buildSuperFreteCartRequest(so) {
   });
 }
 
+/** Caminho de campo do provedor (`to.address`, `products.0.unitary_value`); nada fora disso é guardado. */
+const SAFE_FIELD_PATH_RE = /^[A-Za-z_][A-Za-z0-9_]{0,40}(\.([A-Za-z_][A-Za-z0-9_]{0,40}|\d{1,3})){0,5}$/;
+const SAFE_PROVIDER_CODE_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,39}$/;
+const MAX_FIELD_PATHS = 20;
+
+function countMessages(v) {
+  if (typeof v === "string") return 1;
+  if (Array.isArray(v)) return v.reduce((n, x) => n + countMessages(x), 0);
+  return 0;
+}
+
+/**
+ * Resumo de um erro de validação do provedor. Guarda só nomes de campo, contagem e classe:
+ * as mensagens podem repetir valores enviados (nome, documento, endereço) e são descartadas.
+ * Formatos documentados: `{"errors": {"to.address": [...]}}` e `{"error": {"volumes": [[...]]}}`.
+ */
+export function summarizeProviderValidationError(httpStatus, rawText) {
+  const summary = {
+    source: "provider",
+    httpStatus: Number(httpStatus) || null,
+    providerErrorCode: null,
+    fieldPaths: [],
+    errorCount: 0,
+    errorClass: "generic",
+    providerMessageClass: "generic",
+  };
+  let parsed;
+  try {
+    parsed = JSON.parse(String(rawText ?? ""));
+  } catch {
+    return summary;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return summary;
+
+  const paths = new Set();
+  let count = 0;
+  const walk = (node, prefix, depth) => {
+    if (!node || typeof node !== "object" || Array.isArray(node) || depth > 4) return;
+    for (const [key, value] of Object.entries(node)) {
+      const path = prefix ? `${prefix}.${key}` : key;
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        walk(value, path, depth + 1);
+        continue;
+      }
+      count += Math.max(1, countMessages(value));
+      if (SAFE_FIELD_PATH_RE.test(path)) paths.add(path);
+    }
+  };
+  walk(parsed.errors, "", 0);
+  walk(parsed.error, "", 0);
+
+  const code = [parsed.code, parsed.error_code, parsed.errorCode]
+    .find((c) => typeof c === "string" && SAFE_PROVIDER_CODE_RE.test(c));
+  summary.providerErrorCode = code ?? null;
+  summary.fieldPaths = [...paths].sort().slice(0, MAX_FIELD_PATHS);
+  summary.errorCount = count;
+  if (summary.fieldPaths.length > 0) {
+    summary.errorClass = "field_validation";
+    summary.providerMessageClass = "fields";
+  }
+  return summary;
+}
+
+/** Correios (PAC, SEDEX, Mini Envios): o carrinho aceita um único volume por requisição. */
+const MELHOR_ENVIO_SINGLE_VOLUME_SERVICES = new Set([1, 2, 17]);
+const ME_PARTY_REQUIRED = ["name", "address", "number", "district", "city", "country_id", "postal_code", "state_abbr"];
+/** Regra interna do MasterPalm (não é exigência documentada do Melhor Envio). */
+export const MASTERPALM_ADDRESS_MIN_LENGTH = { address: 3, district: 2, city: 2 };
+
+const isPositiveInt = (v) => Number.isInteger(v) && v > 0;
+const isMoneyString = (v) => typeof v === "string" && /^\d+(\.\d{1,2})?$/.test(v);
+
+function partyContractViolations(party, label) {
+  const p = party && typeof party === "object" ? party : {};
+  const out = [];
+  for (const k of ME_PARTY_REQUIRED) {
+    if (!str(p[k])) out.push(`${label}.${k}`);
+  }
+  if (str(p.postal_code) && !/^\d{8}$/.test(str(p.postal_code))) out.push(`${label}.postal_code`);
+  if (str(p.state_abbr) && !/^[A-Z]{2}$/.test(str(p.state_abbr))) out.push(`${label}.state_abbr`);
+  const cpf = digits(p.document);
+  const cnpj = digits(p.company_document);
+  if (cpf.length !== 11 && cnpj.length !== 14) out.push(`${label}.document`);
+  return out;
+}
+
+function partyQualityViolations(party, label) {
+  const p = party && typeof party === "object" ? party : {};
+  return Object.entries(MASTERPALM_ADDRESS_MIN_LENGTH)
+    .filter(([k, min]) => str(p[k]) && str(p[k]).length < min)
+    .map(([k]) => `${label}.${k}`);
+}
+
+/**
+ * Checagem do corpo do `POST /api/v2/me/cart` antes de enviar.
+ * A. `provider_contract`: o que a documentação do Melhor Envio declara (campos obrigatórios,
+ *    documento PF/PJ, products completo para a DC-e, volume único nos Correios, NF x declaração).
+ * B. `masterpalm_quality`: regra interna de qualidade (endereço curto demais), não do provedor.
+ */
+export function validateMelhorEnvioCartRequest(body) {
+  const b = body && typeof body === "object" ? body : {};
+  const contract = [];
+  if (!isPositiveInt(b.service)) contract.push("service");
+  contract.push(...partyContractViolations(b.from, "from"), ...partyContractViolations(b.to, "to"));
+
+  const products = Array.isArray(b.products) ? b.products : [];
+  if (products.length === 0) contract.push("products");
+  products.forEach((p, i) => {
+    if (!str(p?.name)) contract.push(`products.${i}.name`);
+    if (!/^[1-9]\d*$/.test(str(p?.quantity))) contract.push(`products.${i}.quantity`);
+    if (!isMoneyString(p?.unitary_value)) contract.push(`products.${i}.unitary_value`);
+  });
+
+  const volumes = Array.isArray(b.volumes) ? b.volumes : [];
+  if (volumes.length === 0) contract.push("volumes");
+  if (MELHOR_ENVIO_SINGLE_VOLUME_SERVICES.has(b.service) && volumes.length > 1) contract.push("volumes");
+  volumes.forEach((v, i) => {
+    for (const k of ["height", "width", "length"]) {
+      if (!isPositiveInt(v?.[k])) contract.push(`volumes.${i}.${k}`);
+    }
+    if (!(Number(v?.weight) > 0)) contract.push(`volumes.${i}.weight`);
+  });
+
+  const o = b.options && typeof b.options === "object" ? b.options : {};
+  if (!(Number.isFinite(o.insurance_value) && o.insurance_value >= 0)) contract.push("options.insurance_value");
+  for (const k of ["receipt", "own_hand", "reverse", "non_commercial"]) {
+    if (typeof o[k] !== "boolean") contract.push(`options.${k}`);
+  }
+  const stateRegister = str(b.from?.state_register).toUpperCase();
+  if (o.non_commercial === true) {
+    if ("invoice" in o) contract.push("options.invoice");
+    if (stateRegister && stateRegister !== "ISENTO") contract.push("from.state_register");
+  } else if (o.non_commercial === false) {
+    if (digits(o.invoice?.key).length !== 44) contract.push("options.invoice.key");
+    if (!stateRegister || stateRegister === "ISENTO") contract.push("from.state_register");
+  }
+
+  const unique = (xs) => [...new Set(xs)].sort();
+  if (contract.length > 0) {
+    const fieldPaths = unique(contract);
+    const code = fieldPaths.every((f) => f.startsWith("to."))
+      ? SHIPPING_EXPORT_ERROR.RECIPIENT_DATA_INCOMPLETE
+      : fieldPaths.every((f) => f.startsWith("from."))
+        ? SHIPPING_EXPORT_ERROR.SENDER_DATA_REQUIRED
+        : SHIPPING_EXPORT_ERROR.PROVIDER_PAYLOAD_INVALID;
+    return { ok: false, code, rule: "provider_contract", fieldPaths };
+  }
+
+  const quality = unique([...partyQualityViolations(b.to, "to"), ...partyQualityViolations(b.from, "from")]);
+  if (quality.length > 0) {
+    const code = quality.some((f) => f.startsWith("to."))
+      ? SHIPPING_EXPORT_ERROR.RECIPIENT_ADDRESS_INVALID
+      : SHIPPING_EXPORT_ERROR.SENDER_DATA_REQUIRED;
+    return { ok: false, code, rule: "masterpalm_quality", fieldPaths: quality };
+  }
+  return { ok: true };
+}
+
 /** 4xx determinístico → falha (nada criado); 408/5xx/rede → resultado incerto. */
 export function classifyProviderHttpStatus(status) {
   const s = Number(status) || 0;
@@ -536,7 +699,16 @@ export async function postMelhorEnvioCart({ token, sandbox, body, fetchImpl }) {
   } catch {
     return { outcome: "unknown", code: SHIPPING_EXPORT_ERROR.PROVIDER_UNAVAILABLE, providerStatus: resp.status };
   }
-  if (!resp.ok) return { ...classifyProviderHttpStatus(resp.status), providerStatus: resp.status };
+  if (!resp.ok) {
+    const classified = classifyProviderHttpStatus(resp.status);
+    return {
+      ...classified,
+      providerStatus: resp.status,
+      ...(classified.code === SHIPPING_EXPORT_ERROR.PROVIDER_VALIDATION_FAILED
+        ? { errorDetails: summarizeProviderValidationError(resp.status, text) }
+        : {}),
+    };
+  }
   let parsed;
   try {
     parsed = JSON.parse(text);
@@ -673,6 +845,7 @@ export async function reserveShippingExport({
         tx.set(exportRef, {
           ...state,
           leaseUntil: null,
+          lastErrorDetails: null,
           resolution,
           resolvedByUid: actorUid,
         }, { merge: true });
@@ -701,6 +874,7 @@ export async function reserveShippingExport({
       lastAttemptAt: now,
       updatedAt: now,
       lastErrorCode: null,
+      lastErrorDetails: null,
       ...(resolution ? { resolution, resolvedByUid: actorUid } : {}),
       ...(existing ? {} : { createdAt: now }),
     }, { merge: true });
@@ -736,11 +910,12 @@ export async function finalizeShippingExport({
     updatedAt: now,
     ...(exported ? { exportedAt: now, reconciledManually: false } : {}),
   };
+  const lastErrorDetails = exported ? null : result.errorDetails ?? null;
   await db.runTransaction(async (tx) => {
-    tx.set(exportRef, { ...exportState, leaseUntil: null }, { merge: true });
+    tx.set(exportRef, { ...exportState, lastErrorDetails, leaseUntil: null }, { merge: true });
     tx.set(orderRef, { shipping: { export: exportState } }, { merge: true });
   });
-  return exportState;
+  return { ...exportState, lastErrorDetails };
 }
 
 async function readStoreShippingConfig(db, collectionLojas, storeId) {
@@ -822,6 +997,7 @@ export async function exportShippingOrder({
       status: result.status,
       providerStatus,
       errorCode: state.lastErrorCode,
+      errorDetails: state.lastErrorDetails,
       durationMs: now() - started,
     });
     return { ok: result.status === SHIPPING_EXPORT_STATUS.EXPORTED, ...state };
@@ -847,6 +1023,22 @@ export async function exportShippingOrder({
   if (!built.ok) {
     return finish({ status: SHIPPING_EXPORT_STATUS.FAILED, errorCode: built.code });
   }
+  if (provider === SHIPPING_PROVIDER.MELHOR_ENVIO) {
+    const preflight = validateMelhorEnvioCartRequest(buildMelhorEnvioCartRequest(built.shippingOrder));
+    if (!preflight.ok) {
+      return finish({
+        status: SHIPPING_EXPORT_STATUS.FAILED,
+        errorCode: preflight.code,
+        errorDetails: {
+          source: "preflight",
+          rule: preflight.rule,
+          fieldPaths: preflight.fieldPaths,
+          errorCount: preflight.fieldPaths.length,
+          errorClass: preflight.rule,
+        },
+      });
+    }
+  }
 
   let res;
   try {
@@ -864,7 +1056,10 @@ export async function exportShippingOrder({
     );
   }
   if (res.outcome === "failed") {
-    return finish({ status: SHIPPING_EXPORT_STATUS.FAILED, errorCode: res.code }, res.providerStatus ?? null);
+    return finish(
+      { status: SHIPPING_EXPORT_STATUS.FAILED, errorCode: res.code, errorDetails: res.errorDetails ?? null },
+      res.providerStatus ?? null,
+    );
   }
   return finish({ status: SHIPPING_EXPORT_STATUS.UNKNOWN, errorCode: res.code }, res.providerStatus ?? null);
 }

@@ -71,7 +71,15 @@ void main() {
         ),
         contains('em homologação'),
       );
+      expect(
+        ShippingExportService.messageForErrorCode(
+          'RECIPIENT_ADDRESS_INVALID',
+          provider: 'melhor_envio',
+        ),
+        'Dado de endereço do destinatário inválido. Revise o endereço antes de tentar novamente.',
+      );
       for (final code in [
+        'PROVIDER_PAYLOAD_INVALID',
         'SHIPPING_QUOTE_MISSING',
         'SHIPPING_QUOTE_EXPIRED',
         'SHIPPING_QUOTE_PRICE_MISMATCH',

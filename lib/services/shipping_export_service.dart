@@ -95,6 +95,10 @@ class ShippingExportService {
         return 'Para nota fiscal, informe a chave da NF no pedido e a inscrição estadual do remetente; ou use declaração de conteúdo.';
       case 'RECIPIENT_DATA_INCOMPLETE':
         return 'Os dados de entrega do cliente estão incompletos (CPF, número ou bairro).';
+      case 'RECIPIENT_ADDRESS_INVALID':
+        return 'Dado de endereço do destinatário inválido. Revise o endereço antes de tentar novamente.';
+      case 'PROVIDER_PAYLOAD_INVALID':
+        return 'Os dados do envio não atendem às exigências do $label. Confira o pedido e o remetente.';
       case 'SHIPPING_QUOTE_MISSING':
       case 'SHIPPING_QUOTE_NOT_FOUND':
       case 'SHIPPING_QUOTE_STORE_MISMATCH':
