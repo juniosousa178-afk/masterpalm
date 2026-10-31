@@ -70,6 +70,9 @@ export const SHIPPING_EXPORT_ERROR = {
   SENDER_DATA_REQUIRED: "SENDER_DATA_REQUIRED",
   RECIPIENT_DATA_INCOMPLETE: "RECIPIENT_DATA_INCOMPLETE",
   SENDER_IDENTITY_AMBIGUOUS: "SENDER_IDENTITY_AMBIGUOUS",
+  SENDER_PERSON_TYPE_INVALID: "SENDER_PERSON_TYPE_INVALID",
+  SENDER_CPF_REQUIRED: "SENDER_CPF_REQUIRED",
+  SENDER_CNPJ_REQUIRED: "SENDER_CNPJ_REQUIRED",
   PROVIDER_PAYLOAD_INVALID: "PROVIDER_PAYLOAD_INVALID",
   PROVIDER_AUTH_FAILED: "PROVIDER_AUTH_FAILED",
   PROVIDER_VALIDATION_FAILED: "PROVIDER_VALIDATION_FAILED",
@@ -222,9 +225,46 @@ function money(v) {
   return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null;
 }
 
-/** Remetente cadastrado pela loja (`fretes_secrets.sender`); nenhum valor padrão inventado. */
+/** Tipo do remetente escolhido pela loja (`sender.personType`); só estes valores. */
+export const SENDER_PERSON_TYPE = { PF: "pf", PJ: "pj" };
+const SENDER_PERSON_TYPES = new Set(Object.values(SENDER_PERSON_TYPE));
+
+export function isValidCpfDigits(value) {
+  const s = digits(value);
+  if (s.length !== 11 || /^(\d)\1{10}$/.test(s)) return false;
+  const check = (len) => {
+    let sum = 0;
+    for (let i = 0; i < len; i++) sum += Number(s[i]) * (len + 1 - i);
+    const r = (sum * 10) % 11;
+    return (r === 10 ? 0 : r) === Number(s[len]);
+  };
+  return check(9) && check(10);
+}
+
+export function isValidCnpjDigits(value) {
+  const s = digits(value);
+  if (s.length !== 14 || /^(\d)\1{13}$/.test(s)) return false;
+  const check = (len) => {
+    const weights = len === 12 ? [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2] : [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
+    const sum = weights.reduce((acc, w, i) => acc + Number(s[i]) * w, 0);
+    const r = sum % 11;
+    return (r < 2 ? 0 : 11 - r) === Number(s[len]);
+  };
+  return check(12) && check(13);
+}
+
+/**
+ * Remetente cadastrado pela loja (`fretes_secrets.sender`); nenhum valor padrão inventado.
+ * Com `personType` explícito, o documento do tipo é obrigatório e válido (o outro pode
+ * continuar guardado, mas não é usado). Sem `personType`: CPF ou CNPJ (cadastro antigo).
+ */
 export function validateSender(raw) {
   const s = raw && typeof raw === "object" ? raw : {};
+  const rawType = s.personType;
+  const personType = rawType === undefined || rawType === null || rawType === "" ? null : rawType;
+  if (personType !== null && !SENDER_PERSON_TYPES.has(personType)) {
+    return { ok: false, code: SHIPPING_EXPORT_ERROR.SENDER_DATA_REQUIRED, reason: "person_type_invalid" };
+  }
   const sender = {
     name: str(s.name),
     document: digits(s.document),
@@ -239,7 +279,14 @@ export function validateSender(raw) {
     city: str(s.city),
     state: str(s.state).toUpperCase(),
     shippingDocument: str(s.shippingDocument) === "nota_fiscal" ? "nota_fiscal" : "declaracao_conteudo",
+    ...(personType ? { personType } : {}),
   };
+  if (personType === SENDER_PERSON_TYPE.PF && !isValidCpfDigits(sender.document)) {
+    return { ok: false, code: SHIPPING_EXPORT_ERROR.SENDER_DATA_REQUIRED, reason: "cpf_required" };
+  }
+  if (personType === SENDER_PERSON_TYPE.PJ && !isValidCnpjDigits(sender.companyDocument)) {
+    return { ok: false, code: SHIPPING_EXPORT_ERROR.SENDER_DATA_REQUIRED, reason: "cnpj_required" };
+  }
   const hasDoc = sender.document.length === 11 || sender.companyDocument.length === 14;
   if (
     !sender.name
@@ -251,7 +298,7 @@ export function validateSender(raw) {
     || !sender.city
     || sender.state.length !== 2
   ) {
-    return { ok: false, code: SHIPPING_EXPORT_ERROR.SENDER_DATA_REQUIRED };
+    return { ok: false, code: SHIPPING_EXPORT_ERROR.SENDER_DATA_REQUIRED, reason: "incomplete" };
   }
   return { ok: true, sender };
 }
@@ -402,8 +449,9 @@ export const SENDER_IDENTITY = { PF: "pf", PJ: "pj", AMBIGUOUS: "ambiguous", MIS
 
 /**
  * Tipo do remetente para o Melhor Envio (PF só `document`; PJ só `company_document`).
- * O cadastro (`fretes_secrets.sender`) não tem campo explícito de tipo; regra determinística:
- * só CPF → PF; só CNPJ → PJ; CPF e CNPJ juntos → ambíguo (falha fechado, sem escolher um).
+ * `sender.personType` salvo pela loja é a autoridade; o documento do outro tipo é ignorado.
+ * Cadastro antigo sem `personType`: só CPF → PF; só CNPJ → PJ; CPF e CNPJ juntos → ambíguo
+ * (falha fechado, sem escolher um); nenhum → ausente.
  * Independe de `shippingDocument`: declaração de conteúdo não torna uma PJ em PF.
  */
 export function resolveSenderIdentity(sender) {
@@ -411,10 +459,24 @@ export function resolveSenderIdentity(sender) {
   const cnpj = digits(sender?.companyDocument);
   const hasCpf = cpf.length === 11;
   const hasCnpj = cnpj.length === 14;
-  if (hasCpf && hasCnpj) return { type: SENDER_IDENTITY.AMBIGUOUS };
-  if (hasCnpj) return { type: SENDER_IDENTITY.PJ, document: cnpj };
-  if (hasCpf) return { type: SENDER_IDENTITY.PF, document: cpf };
-  return { type: SENDER_IDENTITY.MISSING };
+  const explicit = sender?.personType;
+  if (explicit === SENDER_PERSON_TYPE.PF) {
+    return hasCpf
+      ? { type: SENDER_IDENTITY.PF, document: cpf, source: "explicit" }
+      : { type: SENDER_IDENTITY.MISSING, source: "explicit" };
+  }
+  if (explicit === SENDER_PERSON_TYPE.PJ) {
+    return hasCnpj
+      ? { type: SENDER_IDENTITY.PJ, document: cnpj, source: "explicit" }
+      : { type: SENDER_IDENTITY.MISSING, source: "explicit" };
+  }
+  if (explicit !== undefined && explicit !== null && explicit !== "") {
+    return { type: SENDER_IDENTITY.MISSING, source: "explicit" };
+  }
+  if (hasCpf && hasCnpj) return { type: SENDER_IDENTITY.AMBIGUOUS, source: "legacy" };
+  if (hasCnpj) return { type: SENDER_IDENTITY.PJ, document: cnpj, source: "legacy" };
+  if (hasCpf) return { type: SENDER_IDENTITY.PF, document: cpf, source: "legacy" };
+  return { type: SENDER_IDENTITY.MISSING, source: "legacy" };
 }
 
 /**
@@ -438,7 +500,7 @@ export function buildMelhorEnvioCartRequest(so) {
     postal_code: so.sender.postalCode,
     document: identity.type === SENDER_IDENTITY.PF ? identity.document : undefined,
     company_document: identity.type === SENDER_IDENTITY.PJ ? identity.document : undefined,
-    state_register: isInvoice ? so.sender.stateRegister : undefined,
+    state_register: isInvoice && identity.type !== SENDER_IDENTITY.PF ? so.sender.stateRegister : undefined,
   };
 
   const to = {
@@ -1211,8 +1273,17 @@ export async function handlePrePedidoShippingExportUpdate({
 
 const SENDER_FIELDS = [
   "name", "document", "companyDocument", "stateRegister", "phone", "postalCode", "address",
-  "number", "complement", "district", "city", "state", "shippingDocument",
+  "number", "complement", "district", "city", "state", "shippingDocument", "personType",
 ];
+
+const SENDER_SAVE_ERROR_BY_REASON = {
+  person_type_invalid: {
+    code: SHIPPING_EXPORT_ERROR.SENDER_PERSON_TYPE_INVALID,
+    message: "Tipo do remetente inválido.",
+  },
+  cpf_required: { code: SHIPPING_EXPORT_ERROR.SENDER_CPF_REQUIRED, message: "Informe um CPF válido do remetente." },
+  cnpj_required: { code: SHIPPING_EXPORT_ERROR.SENDER_CNPJ_REQUIRED, message: "Informe um CNPJ válido do remetente." },
+};
 
 function maskDigits(v) {
   const d = digits(v);
@@ -1330,6 +1401,7 @@ export function createShippingExportHandlers(deps) {
     const snap = await lojaRef(db, collectionLojas, storeId).collection("config").doc(FRETES_SECRETS_DOC).get();
     const data = snap.exists ? snap.data() || {} : {};
     const s = data.sender && typeof data.sender === "object" ? data.sender : {};
+    const identity = resolveSenderIdentity(s).type;
     return {
       flags: {
         melhorEnvio: data.automation?.shippingAutoExportMelhorEnvio === true,
@@ -1350,8 +1422,11 @@ export function createShippingExportHandlers(deps) {
         city: str(s.city),
         state: str(s.state),
         shippingDocument: str(s.shippingDocument) || "declaracao_conteudo",
+        personType: SENDER_PERSON_TYPES.has(s.personType) ? s.personType : null,
       },
-      senderComplete: validateSender(s).ok,
+      senderIdentity: identity,
+      senderComplete: validateSender(s).ok
+        && (identity === SENDER_IDENTITY.PF || identity === SENDER_IDENTITY.PJ),
     };
   }
 
@@ -1378,14 +1453,23 @@ export function createShippingExportHandlers(deps) {
         const next = { ...prev };
         for (const k of SENDER_FIELDS) {
           if (!(k in sender)) continue;
+          if (k === "personType") {
+            if (typeof sender.personType !== "string" || !SENDER_PERSON_TYPES.has(sender.personType)) {
+              const err = SENDER_SAVE_ERROR_BY_REASON.person_type_invalid;
+              throw new HttpsError("invalid-argument", err.message, { code: err.code });
+            }
+            next.personType = sender.personType;
+            continue;
+          }
           const v = str(sender[k]).slice(0, 120);
           if ((k === "document" || k === "companyDocument") && v.includes("•")) continue;
           next[k] = v;
         }
         const checked = validateSender(next);
         if (!checked.ok) {
-          throw new HttpsError("invalid-argument", "Dados do remetente incompletos.", {
-            code: SHIPPING_EXPORT_ERROR.SENDER_DATA_REQUIRED,
+          const err = SENDER_SAVE_ERROR_BY_REASON[checked.reason];
+          throw new HttpsError("invalid-argument", err?.message ?? "Dados do remetente incompletos.", {
+            code: err?.code ?? SHIPPING_EXPORT_ERROR.SENDER_DATA_REQUIRED,
           });
         }
         patch.sender = { ...checked.sender, updatedAt: FieldValue.serverTimestamp(), updatedByUid: uid };

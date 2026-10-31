@@ -17,6 +17,23 @@ enum ShippingExportResolution {
   final String wire;
 }
 
+/// Tipo do remetente salvo pela loja (`sender.personType`); decide o documento enviado.
+enum ShippingSenderPersonType {
+  pf('pf', 'Pessoa Física'),
+  pj('pj', 'Pessoa Jurídica');
+
+  const ShippingSenderPersonType(this.wire, this.label);
+  final String wire;
+  final String label;
+
+  static ShippingSenderPersonType? fromWire(Object? value) {
+    for (final t in values) {
+      if (t.wire == value) return t;
+    }
+    return null;
+  }
+}
+
 class ShippingExportService {
   ShippingExportService._();
 
@@ -97,7 +114,7 @@ class ShippingExportService {
         return 'Os dados de entrega do cliente estão incompletos (CPF, número ou bairro).';
       case 'SENDER_IDENTITY_AMBIGUOUS':
         return 'O remetente tem CPF e CNPJ cadastrados, mas o $label aceita só um (pessoa física ou jurídica). '
-            'Nada foi enviado. Fale com o suporte MasterPalm para definir o tipo do remetente.';
+            'Nada foi enviado. Escolha o tipo do remetente em Fretes e Cupons e salve.';
       case 'PROVIDER_PAYLOAD_INVALID':
         return 'Os dados do envio não atendem às exigências do $label. Confira o pedido e o remetente.';
       case 'SHIPPING_QUOTE_MISSING':
@@ -126,6 +143,45 @@ class ShippingExportService {
         return 'A $label não respondeu como esperado.';
       default:
         return '';
+    }
+  }
+
+  /// Checagem local antes de salvar (o servidor valida de novo, inclusive dígitos).
+  static String? senderDocumentIssue({
+    required ShippingSenderPersonType? personType,
+    required String document,
+    required String companyDocument,
+    required bool hasStoredDocument,
+    required bool hasStoredCompanyDocument,
+  }) {
+    switch (personType) {
+      case ShippingSenderPersonType.pf:
+        return document.trim().isEmpty && !hasStoredDocument
+            ? 'Informe o CPF do remetente (pessoa física).'
+            : null;
+      case ShippingSenderPersonType.pj:
+        return companyDocument.trim().isEmpty && !hasStoredCompanyDocument
+            ? 'Informe o CNPJ do remetente (pessoa jurídica).'
+            : null;
+      case null:
+        return null;
+    }
+  }
+
+  static String? _saveErrorMessage(Object? code) {
+    switch (code) {
+      case 'SENDER_DATA_REQUIRED':
+        return 'Preencha nome, CPF ou CNPJ, CEP, endereço, número, bairro, cidade e UF do remetente.';
+      case 'SENDER_PERSON_TYPE_INVALID':
+        return 'Escolha se o remetente é pessoa física ou pessoa jurídica.';
+      case 'SENDER_CPF_REQUIRED':
+        return 'Para pessoa física, informe um CPF válido do remetente.';
+      case 'SENDER_CNPJ_REQUIRED':
+        return 'Para pessoa jurídica, informe um CNPJ válido do remetente.';
+      case 'PROVIDER_EXPORT_CONTRACT_NOT_VERIFIED':
+        return 'O envio automático para a SuperFrete ainda está em homologação.';
+      default:
+        return null;
     }
   }
 
@@ -202,22 +258,11 @@ class ShippingExportService {
         };
       }
       final details = e.details;
-      if (details is Map && details['code'] == 'SENDER_DATA_REQUIRED') {
-        return {
-          'ok': false,
-          'message':
-              'Preencha nome, CPF ou CNPJ, CEP, endereço, número, bairro, cidade e UF do remetente.',
-        };
-      }
-      if (details is Map &&
-          details['code'] == 'PROVIDER_EXPORT_CONTRACT_NOT_VERIFIED') {
-        return {
-          'ok': false,
-          'message':
-              'O envio automático para a SuperFrete ainda está em homologação.',
-        };
-      }
-      return {'ok': false, 'message': 'Não foi possível salvar a configuração.'};
+      final message = details is Map ? _saveErrorMessage(details['code']) : null;
+      return {
+        'ok': false,
+        'message': message ?? 'Não foi possível salvar a configuração.',
+      };
     } catch (e) {
       debugPrint(
         '[ShippingExport] saveAutomationConfig falhou (type=${e.runtimeType})',

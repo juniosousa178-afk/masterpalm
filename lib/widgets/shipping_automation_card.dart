@@ -27,6 +27,8 @@ class _ShippingAutomationCardState extends State<ShippingAutomationCard> {
   String _documentMasked = '';
   String _companyDocumentMasked = '';
   String _shippingDocument = 'declaracao_conteudo';
+  ShippingSenderPersonType? _personType;
+  String _senderIdentity = 'missing';
 
   final _nameCtrl = TextEditingController();
   final _documentCtrl = TextEditingController();
@@ -87,6 +89,8 @@ class _ShippingAutomationCardState extends State<ShippingAutomationCard> {
           sender['shippingDocument'] == 'nota_fiscal'
               ? 'nota_fiscal'
               : 'declaracao_conteudo';
+      _personType = ShippingSenderPersonType.fromWire(sender['personType']);
+      _senderIdentity = (cfg['senderIdentity'] ?? 'missing').toString();
       _nameCtrl.text = (sender['name'] ?? '').toString();
       _stateRegisterCtrl.text = (sender['stateRegister'] ?? '').toString();
       _phoneCtrl.text = (sender['phone'] ?? '').toString();
@@ -117,12 +121,25 @@ class _ShippingAutomationCardState extends State<ShippingAutomationCard> {
       'city': _cityCtrl.text.trim(),
       'state': _stateCtrl.text.trim().toUpperCase(),
       'shippingDocument': _shippingDocument,
+      if (_personType != null) 'personType': _personType!.wire,
     };
   }
 
   Future<void> _save() async {
+    final documentIssue = ShippingExportService.senderDocumentIssue(
+      personType: _personType,
+      document: _documentCtrl.text,
+      companyDocument: _companyDocumentCtrl.text,
+      hasStoredDocument: _documentMasked.isNotEmpty,
+      hasStoredCompanyDocument: _companyDocumentMasked.isNotEmpty,
+    );
+    if (documentIssue != null) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(documentIssue)));
+      return;
+    }
     setState(() => _saving = true);
-    final hasSenderInput = [
+    final hasSenderInput = _personType != null || [
       _nameCtrl,
       _documentCtrl,
       _companyDocumentCtrl,
@@ -248,23 +265,68 @@ class _ShippingAutomationCardState extends State<ShippingAutomationCard> {
                     ],
                   ),
                   const SizedBox(height: 10),
+                  const Text(
+                    'Tipo do remetente',
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                  ),
+                  RadioGroup<ShippingSenderPersonType>(
+                    groupValue: _personType,
+                    onChanged: (v) => setState(() => _personType = v),
+                    child: Column(
+                      children: [
+                        for (final t in ShippingSenderPersonType.values)
+                          RadioListTile<ShippingSenderPersonType>(
+                            contentPadding: EdgeInsets.zero,
+                            dense: true,
+                            value: t,
+                            title: Text(t.label),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (_personType == null && _senderIdentity == 'ambiguous')
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Text(
+                        'O remetente tem CPF e CNPJ cadastrados. Escolha o tipo do remetente e salve: '
+                        'sem isso, o envio automático ao Melhor Envio não é feito.',
+                        style: TextStyle(
+                            fontSize: 12, color: Colors.orange.shade800),
+                      ),
+                    ),
                   _field(_nameCtrl, 'Nome ou razão social'),
-                  _field(
-                    _documentCtrl,
-                    'CPF',
-                    hint: _documentMasked.isNotEmpty
-                        ? 'Cadastrado: $_documentMasked'
-                        : null,
-                    keyboardType: TextInputType.number,
-                  ),
-                  _field(
-                    _companyDocumentCtrl,
-                    'CNPJ',
-                    hint: _companyDocumentMasked.isNotEmpty
-                        ? 'Cadastrado: $_companyDocumentMasked'
-                        : null,
-                    keyboardType: TextInputType.number,
-                  ),
+                  if (_personType != ShippingSenderPersonType.pj)
+                    _field(
+                      _documentCtrl,
+                      'CPF',
+                      hint: _documentMasked.isNotEmpty
+                          ? 'Cadastrado: $_documentMasked'
+                          : null,
+                      keyboardType: TextInputType.number,
+                    ),
+                  if (_personType != ShippingSenderPersonType.pf)
+                    _field(
+                      _companyDocumentCtrl,
+                      'CNPJ',
+                      hint: _companyDocumentMasked.isNotEmpty
+                          ? 'Cadastrado: $_companyDocumentMasked'
+                          : null,
+                      keyboardType: TextInputType.number,
+                    ),
+                  if (_personType == ShippingSenderPersonType.pf &&
+                          _companyDocumentMasked.isNotEmpty ||
+                      _personType == ShippingSenderPersonType.pj &&
+                          _documentMasked.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Text(
+                        _personType == ShippingSenderPersonType.pf
+                            ? 'O CNPJ cadastrado antes continua guardado, mas não é usado no envio.'
+                            : 'O CPF cadastrado antes continua guardado, mas não é usado no envio.',
+                        style: TextStyle(
+                            fontSize: 12, color: Colors.grey.shade700),
+                      ),
+                    ),
                   _field(_phoneCtrl, 'Telefone',
                       keyboardType: TextInputType.phone),
                   _field(_postalCodeCtrl, 'CEP',
@@ -299,7 +361,8 @@ class _ShippingAutomationCardState extends State<ShippingAutomationCard> {
                       setState(() => _shippingDocument = v);
                     },
                   ),
-                  if (_shippingDocument == 'nota_fiscal') ...[
+                  if (_shippingDocument == 'nota_fiscal' &&
+                      _personType != ShippingSenderPersonType.pf) ...[
                     const SizedBox(height: 10),
                     _field(_stateRegisterCtrl, 'Inscrição estadual'),
                   ],
@@ -307,8 +370,12 @@ class _ShippingAutomationCardState extends State<ShippingAutomationCard> {
                     Padding(
                       padding: const EdgeInsets.only(top: 6),
                       child: Text(
-                        'Com nota fiscal, o pedido só é enviado quando tiver a chave da nota '
-                        'e a inscrição estadual do remetente.',
+                        _personType == ShippingSenderPersonType.pf
+                            ? 'Para pessoa física, a inscrição estadual não é usada. '
+                                'Com nota fiscal, o Melhor Envio exige a inscrição estadual do remetente; '
+                                'use declaração de conteúdo.'
+                            : 'Com nota fiscal, o pedido só é enviado quando tiver a chave da nota '
+                                'e a inscrição estadual do remetente.',
                         style: TextStyle(
                             fontSize: 12, color: Colors.orange.shade800),
                       ),

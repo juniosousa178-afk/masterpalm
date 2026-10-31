@@ -76,7 +76,11 @@ void main() {
           'SENDER_IDENTITY_AMBIGUOUS',
           provider: 'melhor_envio',
         ),
-        allOf(contains('CPF e CNPJ'), contains('Nada foi enviado')),
+        allOf(
+          contains('CPF e CNPJ'),
+          contains('Nada foi enviado'),
+          contains('Escolha o tipo do remetente em Fretes e Cupons'),
+        ),
       );
       for (final code in [
         'PROVIDER_PAYLOAD_INVALID',
@@ -160,6 +164,43 @@ void main() {
       expect(card, contains("if (!_autoSuperFrete) 'superFrete': false"));
       expect(card.contains("'superFrete': _autoSuperFrete"), isFalse);
       expect(card, contains("'stateRegister': _stateRegisterCtrl.text.trim()"));
+    });
+
+    test('tipo do remetente: só pf/pj, salvo e recarregado pelo callable', () {
+      expect(ShippingSenderPersonType.fromWire('pf'), ShippingSenderPersonType.pf);
+      expect(ShippingSenderPersonType.fromWire('pj'), ShippingSenderPersonType.pj);
+      for (final bad in [null, '', 'PF', 'juridica', 1]) {
+        expect(ShippingSenderPersonType.fromWire(bad), isNull, reason: '$bad');
+      }
+      expect(ShippingSenderPersonType.pf.label, 'Pessoa Física');
+      expect(ShippingSenderPersonType.pj.label, 'Pessoa Jurídica');
+
+      final card =
+          File('lib/widgets/shipping_automation_card.dart').readAsStringSync();
+      expect(card, contains("'Tipo do remetente'"));
+      expect(card, contains('RadioGroup<ShippingSenderPersonType>'));
+      expect(card, contains("if (_personType != null) 'personType': _personType!.wire"));
+      expect(card, contains("ShippingSenderPersonType.fromWire(sender['personType'])"));
+      expect(card.contains('companyDocument: null'), isFalse,
+          reason: 'documentos antigos não são apagados pela tela');
+    });
+
+    test('checagem local do documento conforme o tipo', () {
+      String? issue(ShippingSenderPersonType? t,
+              {String cpf = '', String cnpj = '', bool cpfSalvo = false, bool cnpjSalvo = false}) =>
+          ShippingExportService.senderDocumentIssue(
+            personType: t,
+            document: cpf,
+            companyDocument: cnpj,
+            hasStoredDocument: cpfSalvo,
+            hasStoredCompanyDocument: cnpjSalvo,
+          );
+      expect(issue(ShippingSenderPersonType.pf, cnpjSalvo: true), contains('CPF'));
+      expect(issue(ShippingSenderPersonType.pf, cpfSalvo: true), isNull);
+      expect(issue(ShippingSenderPersonType.pf, cpf: '52998224725'), isNull);
+      expect(issue(ShippingSenderPersonType.pj, cpfSalvo: true), contains('CNPJ'));
+      expect(issue(ShippingSenderPersonType.pj, cnpjSalvo: true), isNull);
+      expect(issue(null), isNull);
     });
   });
 }

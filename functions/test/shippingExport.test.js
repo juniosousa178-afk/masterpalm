@@ -35,8 +35,12 @@ import {
   cepMatchesUf,
   resolveSenderIdentity,
   SENDER_IDENTITY,
+  SENDER_PERSON_TYPE,
+  isValidCpfDigits,
+  isValidCnpjDigits,
   MASTERPALM_ADDRESS_MIN_LENGTH,
 } from "../src/shippingExport.js";
+import { createMelhorEnvioHandlers } from "../src/melhorEnvioIntegration.js";
 import { SHIPPING_QUOTE_ERROR, SHIPPING_QUOTE_RETENTION_MS } from "../src/shippingQuoteReceipt.js";
 import { makeDb } from "./shippingMemoryDb.js";
 
@@ -1298,3 +1302,197 @@ describe("Melhor Envio — identidade do remetente (PF/PJ)", () => {
     assert.ok(!sf.includes("resolveSenderIdentity"));
   });
 });
+
+describe("Melhor Envio — tipo explícito do remetente (personType)", () => {
+  const CPF_OK = "52998224725";
+  const CNPJ_OK = "11222333000181";
+  const SENDER_ONLY_CPF = { ...SENDER, name: "Ana Remetente", companyDocument: "", document: CPF_OK };
+  const SENDER_ONLY_CNPJ = { ...SENDER, companyDocument: CNPJ_OK };
+  const SENDER_BOTH_OK = { ...SENDER, companyDocument: CNPJ_OK, document: CPF_OK };
+  const SECRETS = `lojas/${STORE_A}/config/fretes_secrets`;
+  const save = (db, sender, flags) =>
+    handlers(db, { data: { lojaId: STORE_A, sender, ...(flags ? { flags } : {}) } }).shippingSaveAutomationConfig();
+  const getCfg = (db) => handlers(db, { data: { lojaId: STORE_A } }).shippingGetAutomationConfig();
+  const captureLogs = async (fn) => {
+    const lines = [];
+    const orig = { log: console.log, warn: console.warn, error: console.error };
+    console.log = console.warn = console.error = (...a) => lines.push(a.map(String).join(" "));
+    try { await fn(); } finally { Object.assign(console, orig); }
+    return lines.join("\n");
+  };
+
+  it("dígitos verificadores de CPF e CNPJ", () => {
+    assert.equal(isValidCpfDigits(CPF_OK), true);
+    assert.equal(isValidCpfDigits("52998224726"), false);
+    assert.equal(isValidCpfDigits("11111111111"), false);
+    assert.equal(isValidCnpjDigits(CNPJ_OK), true);
+    assert.equal(isValidCnpjDigits("12345678000190"), false);
+    assert.equal(isValidCnpjDigits("00000000000000"), false);
+  });
+
+  it("cadastro antigo sem personType: só CPF → PF; só CNPJ → PJ; os dois → ambíguo; nenhum → ausente", () => {
+    assert.deepEqual(resolveSenderIdentity(SENDER_ONLY_CPF), { type: SENDER_IDENTITY.PF, document: CPF_OK, source: "legacy" });
+    assert.deepEqual(resolveSenderIdentity(SENDER_ONLY_CNPJ), { type: SENDER_IDENTITY.PJ, document: CNPJ_OK, source: "legacy" });
+    assert.deepEqual(resolveSenderIdentity(SENDER_BOTH_OK), { type: SENDER_IDENTITY.AMBIGUOUS, source: "legacy" });
+    assert.deepEqual(resolveSenderIdentity({ ...SENDER, companyDocument: "" }), { type: SENDER_IDENTITY.MISSING, source: "legacy" });
+  });
+
+  it("personType é a autoridade quando CPF e CNPJ coexistem; tipo inválido falha fechado", () => {
+    assert.equal(resolveSenderIdentity({ ...SENDER_BOTH_OK, personType: "pf" }).type, SENDER_IDENTITY.PF);
+    assert.equal(resolveSenderIdentity({ ...SENDER_BOTH_OK, personType: "pj" }).type, SENDER_IDENTITY.PJ);
+    assert.equal(resolveSenderIdentity({ ...SENDER_ONLY_CNPJ, personType: "pf" }).type, SENDER_IDENTITY.MISSING);
+    assert.equal(resolveSenderIdentity({ ...SENDER_BOTH_OK, personType: "PJ" }).type, SENDER_IDENTITY.MISSING);
+    assert.equal(validateSenderReason({ ...SENDER_BOTH_OK, personType: "juridica" }), "person_type_invalid");
+  });
+
+  it("personType=pf com CPF e CNPJ guardados: payload envia só o CPF, sem IE", () => {
+    const body = meBody({ sender: { ...SENDER_BOTH_OK, personType: SENDER_PERSON_TYPE.PF, stateRegister: "123456789" } });
+    assert.equal(body.from.document, CPF_OK);
+    assert.equal("company_document" in body.from, false);
+    assert.equal("state_register" in body.from, false);
+    assert.equal(body.options.non_commercial, true);
+    assert.deepEqual(validateMelhorEnvioCartRequest(body), { ok: true });
+  });
+
+  it("personType=pj com CPF e CNPJ guardados: payload envia só o CNPJ", () => {
+    const body = meBody({ sender: { ...SENDER_BOTH_OK, personType: SENDER_PERSON_TYPE.PJ } });
+    assert.equal(body.from.company_document, CNPJ_OK);
+    assert.equal("document" in body.from, false);
+    assert.equal("state_register" in body.from, false);
+    assert.deepEqual(validateMelhorEnvioCartRequest(body), { ok: true });
+  });
+
+  it("PJ com nota fiscal mantém a regra fiscal (IE + chave); PF com nota fiscal não envia IE e não chega ao POST", () => {
+    const nf = order("melhor_envio", { notaFiscal: { chave: "1".repeat(44) } });
+    const pj = meBody({ o: nf, sender: { ...SENDER_BOTH_OK, personType: "pj", shippingDocument: "nota_fiscal", stateRegister: "123456789" } });
+    assert.equal(pj.from.state_register, "123456789");
+    assert.equal(pj.options.non_commercial, false);
+    assert.deepEqual(validateMelhorEnvioCartRequest(pj), { ok: true });
+    const pf = meBody({ o: nf, sender: { ...SENDER_BOTH_OK, personType: "pf", shippingDocument: "nota_fiscal", stateRegister: "123456789" } });
+    assert.equal("state_register" in pf.from, false);
+    assert.equal(validateMelhorEnvioCartRequest(pf).ok, false);
+  });
+
+  it("salvar PF sem CPF (ou com CPF inválido) é recusado, sem gravar", async () => {
+    const db = newDb({ [SECRETS]: { sender: SENDER_ONLY_CNPJ } });
+    await assert.rejects(save(db, { ...SENDER_ONLY_CNPJ, personType: "pf" }),
+      (e) => e.code === "invalid-argument" && e.details?.code === SHIPPING_EXPORT_ERROR.SENDER_CPF_REQUIRED);
+    await assert.rejects(save(db, { ...SENDER_ONLY_CNPJ, document: "52998224726", personType: "pf" }),
+      (e) => e.details?.code === SHIPPING_EXPORT_ERROR.SENDER_CPF_REQUIRED);
+    assert.equal(db.writes.length, 0);
+  });
+
+  it("salvar PJ sem CNPJ (ou com CNPJ inválido) é recusado, sem gravar", async () => {
+    const db = newDb({ [SECRETS]: { sender: SENDER_ONLY_CPF } });
+    await assert.rejects(save(db, { ...SENDER_ONLY_CPF, personType: "pj" }),
+      (e) => e.code === "invalid-argument" && e.details?.code === SHIPPING_EXPORT_ERROR.SENDER_CNPJ_REQUIRED);
+    await assert.rejects(save(db, { ...SENDER_ONLY_CPF, companyDocument: "12345678000190", personType: "pj" }),
+      (e) => e.details?.code === SHIPPING_EXPORT_ERROR.SENDER_CNPJ_REQUIRED);
+    assert.equal(db.writes.length, 0);
+  });
+
+  it("personType fora de pf/pj é recusado, sem gravar", async () => {
+    const db = newDb({ [SECRETS]: { sender: SENDER_BOTH_OK } });
+    for (const bad of ["PF", "pessoa_fisica", "", " pf", null, 1, true, {}]) {
+      await assert.rejects(save(db, { ...SENDER_BOTH_OK, personType: bad }),
+        (e) => e.code === "invalid-argument" && e.details?.code === SHIPPING_EXPORT_ERROR.SENDER_PERSON_TYPE_INVALID,
+        `aceitou ${JSON.stringify(bad)}`);
+    }
+    assert.equal(db.writes.length, 0);
+  });
+
+  it("salvar e recarregar mantém personType; documentos antigos ficam guardados, só mascarados na leitura", async () => {
+    const db = newDb({ [SECRETS]: { sender: SENDER_BOTH_OK } });
+    const before = await getCfg(db);
+    assert.equal(before.sender.personType, null);
+    assert.equal(before.senderIdentity, SENDER_IDENTITY.AMBIGUOUS);
+    assert.equal(before.senderComplete, false);
+
+    await save(db, { ...SENDER_BOTH_OK, document: "••••4725", companyDocument: "••••0181", personType: "pj" });
+    const stored = db.docs.get(SECRETS).sender;
+    assert.equal(stored.personType, "pj");
+    assert.equal(stored.document, CPF_OK, "CPF antigo não é apagado");
+    assert.equal(stored.companyDocument, CNPJ_OK);
+
+    const after = await getCfg(db);
+    assert.equal(after.sender.personType, "pj");
+    assert.equal(after.senderIdentity, SENDER_IDENTITY.PJ);
+    assert.equal(after.senderComplete, true);
+    assert.ok(!JSON.stringify(after).includes(CPF_OK));
+    assert.ok(!JSON.stringify(after).includes(CNPJ_OK));
+  });
+
+  it("salvamentos sem personType (flags, remetente de app antigo, token do Melhor Envio) não apagam o tipo", async () => {
+    const db = newDb({ [SECRETS]: { sender: { ...SENDER_BOTH_OK, personType: "pf" } } });
+    await handlers(db, { data: { lojaId: STORE_A, flags: { melhorEnvio: false } } }).shippingSaveAutomationConfig();
+    await save(db, { ...SENDER_BOTH_OK, city: "Campinas" });
+    const meFetch = async () => response(200, { firstname: "Loja" });
+    await createMelhorEnvioHandlers({
+      db,
+      collectionLojas: "lojas",
+      canManageStoreConfigServerSide: async () => true,
+      checkRateLimit: async () => {},
+      getCallableIdentifier: () => "uid-1",
+      fetchWithTimeout: meFetch,
+      request: { auth: { uid: "uid-1", token: {} }, data: { lojaId: STORE_A, token: TOKEN_A, cepOrigem: "01310100", sandbox: false } },
+    }).melhorEnvioSaveConfig();
+    const stored = db.docs.get(SECRETS);
+    assert.equal(stored.sender.personType, "pf");
+    assert.equal(stored.sender.city, "Campinas");
+    assert.equal(stored.melhor_envio.token, TOKEN_A);
+    assert.equal((await getCfg(db)).senderIdentity, SENDER_IDENTITY.PF);
+  });
+
+  it("só o callable de automação grava fretes_secrets.sender (publicação e integrações não tocam no remetente)", () => {
+    const srcDir = new URL("../src/", import.meta.url);
+    const files = ["../index.js", ...["melhorEnvioIntegration.js", "superFreteIntegration.js", "shippingPreOrder.js",
+      "storeQuotePublication.js"].map((f) => `../src/${f}`)];
+    for (const f of files) {
+      const src = readFileSync(new URL(f, srcDir), "utf8");
+      assert.ok(!/\bsender\b/.test(src), `${f} referencia sender`);
+    }
+  });
+
+  it("retry usa o personType salvo: ambíguo falha sem POST; depois de escolher PJ, envia só o CNPJ", async () => {
+    const db = newDb({ ...storeDocs({ sender: SENDER_BOTH_OK }), ...marker() });
+    const first = await runPaid({ db, fetchImpl: makeFetch() });
+    assert.equal(first.lastErrorCode, SHIPPING_EXPORT_ERROR.SENDER_IDENTITY_AMBIGUOUS);
+
+    const fetchImpl = makeFetch();
+    const logs = await captureLogs(async () => {
+      await save(db, { personType: "pj" });
+      const res = await retryCallable(db, fetchImpl);
+      assert.equal(res.status, SHIPPING_EXPORT_STATUS.EXPORTED);
+    });
+    assert.equal(fetchImpl.posts().length, 1);
+    const from = fetchImpl.posts()[0].body.from;
+    assert.equal(from.company_document, CNPJ_OK);
+    assert.equal("document" in from, false);
+    assert.equal(exportDoc(db).attempts, 2);
+    for (const forbidden of [CPF_OK, CNPJ_OK, TOKEN_A, "Loja A Ltda", "Rua da Loja"]) {
+      assert.ok(!logs.includes(forbidden), `log contém ${forbidden}`);
+    }
+    assertNoPii(exportDoc(db), "ledger");
+    assert.ok(!JSON.stringify(exportDoc(db)).includes(CNPJ_OK));
+  });
+
+  it("personType=pf: exportação envia só o CPF, sem PII em log nem no ledger", async () => {
+    const db = newDb({ ...storeDocs({ sender: { ...SENDER_BOTH_OK, personType: "pf" } }), ...marker() });
+    const fetchImpl = makeFetch();
+    const logs = await captureLogs(() => runPaid({ db, fetchImpl }));
+    assert.equal(exportDoc(db).status, SHIPPING_EXPORT_STATUS.EXPORTED);
+    const from = fetchImpl.posts()[0].body.from;
+    assert.equal(from.document, CPF_OK);
+    assert.equal("company_document" in from, false);
+    for (const forbidden of [CPF_OK, CNPJ_OK, TOKEN_A]) assert.ok(!logs.includes(forbidden), `log contém ${forbidden}`);
+    assert.ok(!JSON.stringify(exportDoc(db)).includes(CPF_OK));
+  });
+});
+
+function validateSenderReason(sender) {
+  const built = buildShippingOrder({
+    order: order(), storeId: STORE_A, orderId: ORDER, provider: "melhor_envio", sender,
+    quote: { provider: "melhor_envio", providerPackage: ME_PACKAGE },
+  });
+  return built.ok ? null : built.reason;
+}
