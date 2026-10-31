@@ -185,6 +185,19 @@ void main() {
           reason: 'documentos antigos não são apagados pela tela');
     });
 
+    test('campo CNPJ aceita letras (CNPJ alfanumérico), sem teclado só numérico', () {
+      final card =
+          File('lib/widgets/shipping_automation_card.dart').readAsStringSync();
+      final start = card.indexOf("'CNPJ (números ou letras)'");
+      expect(start, greaterThan(0));
+      final cnpjField = card.substring(start, card.indexOf('),', card.indexOf('inputFormatters', start)));
+      expect(cnpjField, contains('TextInputType.text'));
+      expect(cnpjField, contains('TextCapitalization.characters'));
+      expect(cnpjField, contains(r"RegExp(r'[0-9A-Za-z./\- ]')"));
+      expect(cnpjField.contains('TextInputType.number'), isFalse);
+      expect(cnpjField.contains('digitsOnly'), isFalse);
+    });
+
     test('checagem local do documento conforme o tipo', () {
       String? issue(ShippingSenderPersonType? t,
               {String cpf = '', String cnpj = '', bool cpfSalvo = false, bool cnpjSalvo = false}) =>

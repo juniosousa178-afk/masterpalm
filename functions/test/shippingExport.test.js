@@ -37,7 +37,9 @@ import {
   SENDER_IDENTITY,
   SENDER_PERSON_TYPE,
   isValidCpfDigits,
-  isValidCnpjDigits,
+  isValidCnpj,
+  normalizeCnpj,
+  isCnpjShape,
   MASTERPALM_ADDRESS_MIN_LENGTH,
 } from "../src/shippingExport.js";
 import { createMelhorEnvioHandlers } from "../src/melhorEnvioIntegration.js";
@@ -1325,9 +1327,9 @@ describe("Melhor Envio — tipo explícito do remetente (personType)", () => {
     assert.equal(isValidCpfDigits(CPF_OK), true);
     assert.equal(isValidCpfDigits("52998224726"), false);
     assert.equal(isValidCpfDigits("11111111111"), false);
-    assert.equal(isValidCnpjDigits(CNPJ_OK), true);
-    assert.equal(isValidCnpjDigits("12345678000190"), false);
-    assert.equal(isValidCnpjDigits("00000000000000"), false);
+    assert.equal(isValidCnpj(CNPJ_OK), true);
+    assert.equal(isValidCnpj("12345678000190"), false);
+    assert.equal(isValidCnpj("00000000000000"), false);
   });
 
   it("cadastro antigo sem personType: só CPF → PF; só CNPJ → PJ; os dois → ambíguo; nenhum → ausente", () => {
@@ -1486,6 +1488,124 @@ describe("Melhor Envio — tipo explícito do remetente (personType)", () => {
     assert.equal("company_document" in from, false);
     for (const forbidden of [CPF_OK, CNPJ_OK, TOKEN_A]) assert.ok(!logs.includes(forbidden), `log contém ${forbidden}`);
     assert.ok(!JSON.stringify(exportDoc(db)).includes(CPF_OK));
+  });
+});
+
+describe("CNPJ numérico e alfanumérico (Receita Federal)", () => {
+  const CPF_OK = "52998224725";
+  const CNPJ_NUM = "11222333000181";
+  const CNPJ_ALFA = "12ABC34501DE35";
+  const SECRETS = `lojas/${STORE_A}/config/fretes_secrets`;
+  const SENDER_ALFA = { ...SENDER, companyDocument: CNPJ_ALFA };
+  const save = (db, sender) =>
+    handlers(db, { data: { lojaId: STORE_A, sender } }).shippingSaveAutomationConfig();
+
+  it("valida CNPJ numérico antigo e alfanumérico pelo mesmo algoritmo de DV", () => {
+    assert.equal(isValidCnpj(CNPJ_NUM), true);
+    assert.equal(isValidCnpj("11222333000182"), false);
+    assert.equal(isValidCnpj(CNPJ_ALFA), true, "exemplo oficial 12.ABC.345/01DE-35");
+    assert.equal(isValidCnpj("12ABC34501DE36"), false, "DV alfanumérico errado");
+    assert.equal(isValidCnpj("12ABC34501DF35"), false);
+  });
+
+  it("normaliza: maiúsculas, sem pontuação, letras preservadas, sempre string", () => {
+    assert.equal(normalizeCnpj("12.abc.345/01de-35"), CNPJ_ALFA);
+    assert.equal(normalizeCnpj(" 11.222.333/0001-81 "), CNPJ_NUM);
+    assert.equal(isValidCnpj("12.abc.345/01de-35"), true);
+    assert.match(normalizeCnpj("12abc34501de35"), /ABC/);
+    assert.equal(typeof normalizeCnpj(11222333000181), "string");
+  });
+
+  it("exige 14 posições e as duas últimas numéricas", () => {
+    assert.equal(isValidCnpj("12ABC34501DE3"), false);
+    assert.equal(isValidCnpj("12ABC34501DE355"), false);
+    assert.equal(isCnpjShape("12ABC34501DEA5"), false);
+    assert.equal(isValidCnpj("12ABC34501DEA5"), false);
+    assert.equal(isCnpjShape(CNPJ_ALFA), true);
+    assert.equal(isCnpjShape(Number(CNPJ_NUM)), false, "nunca número");
+  });
+
+  it("salvar PJ com CNPJ numérico válido é aceito e guardado como string", async () => {
+    const db = newDb();
+    await save(db, { ...SENDER, companyDocument: "11.222.333/0001-81", personType: "pj" });
+    const stored = db.docs.get(SECRETS).sender;
+    assert.equal(stored.companyDocument, CNPJ_NUM);
+    assert.equal(typeof stored.companyDocument, "string");
+  });
+
+  it("salvar PJ com CNPJ alfanumérico válido (minúsculo e formatado) guarda a forma canônica", async () => {
+    const db = newDb();
+    await save(db, { ...SENDER, companyDocument: "12.abc.345/01de-35", personType: "pj" });
+    const stored = db.docs.get(SECRETS).sender;
+    assert.equal(stored.companyDocument, CNPJ_ALFA);
+    assert.equal(stored.personType, "pj");
+    const cfg = await handlers(db, { data: { lojaId: STORE_A } }).shippingGetAutomationConfig();
+    assert.equal(cfg.sender.companyDocumentMasked, "••••DE35");
+    assert.equal(cfg.senderIdentity, SENDER_IDENTITY.PJ);
+    assert.ok(!JSON.stringify(cfg).includes(CNPJ_ALFA));
+  });
+
+  it("salvar PJ com CNPJ inválido (DV, tamanho ou DV com letra) é recusado, sem gravar", async () => {
+    const db = newDb();
+    for (const bad of ["12ABC34501DE36", "12ABC34501DE3", "12ABC34501DEA5", "11222333000182"]) {
+      await assert.rejects(save(db, { ...SENDER, companyDocument: bad, personType: "pj" }),
+        (e) => e.code === "invalid-argument" && e.details?.code === SHIPPING_EXPORT_ERROR.SENDER_CNPJ_REQUIRED, bad);
+    }
+    assert.equal(db.writes.length, 0);
+  });
+
+  it("cadastro antigo só com CNPJ alfanumérico resolve PJ; com CPF junto continua ambíguo", () => {
+    assert.deepEqual(resolveSenderIdentity(SENDER_ALFA), { type: SENDER_IDENTITY.PJ, document: CNPJ_ALFA, source: "legacy" });
+    assert.equal(resolveSenderIdentity({ ...SENDER_ALFA, document: CPF_OK }).type, SENDER_IDENTITY.AMBIGUOUS);
+  });
+
+  it("payload PJ alfanumérico: só from.company_document canônico; checagem não exige só dígitos", () => {
+    const body = meBody({ sender: { ...SENDER_ALFA, document: CPF_OK, personType: "pj" } });
+    assert.equal(body.from.company_document, CNPJ_ALFA);
+    assert.equal(typeof body.from.company_document, "string");
+    assert.equal("document" in body.from, false);
+    assert.deepEqual(validateMelhorEnvioCartRequest(body), { ok: true });
+  });
+
+  it("payload PF com CNPJ alfanumérico guardado: só from.document", () => {
+    const body = meBody({ sender: { ...SENDER_ALFA, document: CPF_OK, personType: "pf" } });
+    assert.equal(body.from.document, CPF_OK);
+    assert.equal("company_document" in body.from, false);
+    assert.deepEqual(validateMelhorEnvioCartRequest(body), { ok: true });
+  });
+
+  it("checagem recusa company_document fora da forma canônica (formatado ou minúsculo)", () => {
+    for (const raw of ["12.ABC.345/01DE-35", "12abc34501de35", "12ABC34501DEA5"]) {
+      const body = meBody({ sender: SENDER_ALFA });
+      body.from.company_document = raw;
+      assert.deepEqual(validateMelhorEnvioCartRequest(body).fieldPaths, ["from.company_document"], raw);
+    }
+  });
+
+  it("destinatário com CNPJ alfanumérico vai em to.company_document; CPF continua em to.document", () => {
+    const pj = meBody({ o: order("melhor_envio", { cliente: { ...order().cliente, cpf: "12.abc.345/01de-35" } }) });
+    assert.equal(pj.to.company_document, CNPJ_ALFA);
+    assert.equal("document" in pj.to, false);
+    assert.deepEqual(validateMelhorEnvioCartRequest(pj), { ok: true });
+    const pf = meBody();
+    assert.equal(pf.to.document, "98765432100");
+    assert.equal("company_document" in pf.to, false);
+  });
+
+  it("exportação PJ alfanumérica envia o CNPJ canônico, sem CPF/CNPJ em log nem no ledger", async () => {
+    const db = newDb({ ...storeDocs({ sender: { ...SENDER_ALFA, document: CPF_OK, personType: "pj" } }), ...marker() });
+    const fetchImpl = makeFetch();
+    const lines = [];
+    const orig = { log: console.log, warn: console.warn, error: console.error };
+    console.log = console.warn = console.error = (...a) => lines.push(a.map(String).join(" "));
+    try { await runPaid({ db, fetchImpl }); } finally { Object.assign(console, orig); }
+    assert.equal(exportDoc(db).status, SHIPPING_EXPORT_STATUS.EXPORTED);
+    const from = fetchImpl.posts()[0].body.from;
+    assert.equal(from.company_document, CNPJ_ALFA);
+    assert.equal("document" in from, false);
+    const out = lines.join("\n");
+    for (const forbidden of [CPF_OK, CNPJ_ALFA, TOKEN_A]) assert.ok(!out.includes(forbidden), `log contém ${forbidden}`);
+    assert.ok(!JSON.stringify(exportDoc(db)).includes(CNPJ_ALFA));
   });
 });
 

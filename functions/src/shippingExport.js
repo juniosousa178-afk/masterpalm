@@ -241,12 +241,25 @@ export function isValidCpfDigits(value) {
   return check(9) && check(10);
 }
 
-export function isValidCnpjDigits(value) {
-  const s = digits(value);
-  if (s.length !== 14 || /^(\d)\1{13}$/.test(s)) return false;
+/**
+ * CNPJ numérico antigo ou alfanumérico (Receita Federal): 12 posições A-Z/0-9 + 2 DVs numéricos.
+ * Forma canônica: maiúsculas, sem pontuação, letras preservadas; sempre string.
+ */
+export function normalizeCnpj(value) {
+  return str(value).toUpperCase().replace(/[^0-9A-Z]/g, "");
+}
+
+const CNPJ_SHAPE = /^[0-9A-Z]{12}[0-9]{2}$/;
+
+export const isCnpjShape = (value) => typeof value === "string" && CNPJ_SHAPE.test(value);
+
+/** DV módulo 11; cada caractere vale `código ASCII - 48` (dígitos 0-9, A=17 … Z=42). */
+export function isValidCnpj(value) {
+  const s = normalizeCnpj(value);
+  if (!CNPJ_SHAPE.test(s) || /^(.)\1{13}$/.test(s)) return false;
   const check = (len) => {
     const weights = len === 12 ? [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2] : [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
-    const sum = weights.reduce((acc, w, i) => acc + Number(s[i]) * w, 0);
+    const sum = weights.reduce((acc, w, i) => acc + (s.charCodeAt(i) - 48) * w, 0);
     const r = sum % 11;
     return (r < 2 ? 0 : 11 - r) === Number(s[len]);
   };
@@ -268,7 +281,7 @@ export function validateSender(raw) {
   const sender = {
     name: str(s.name),
     document: digits(s.document),
-    companyDocument: digits(s.companyDocument),
+    companyDocument: normalizeCnpj(s.companyDocument),
     stateRegister: str(s.stateRegister).toUpperCase(),
     phone: digits(s.phone),
     postalCode: normalizeCep(s.postalCode),
@@ -284,10 +297,10 @@ export function validateSender(raw) {
   if (personType === SENDER_PERSON_TYPE.PF && !isValidCpfDigits(sender.document)) {
     return { ok: false, code: SHIPPING_EXPORT_ERROR.SENDER_DATA_REQUIRED, reason: "cpf_required" };
   }
-  if (personType === SENDER_PERSON_TYPE.PJ && !isValidCnpjDigits(sender.companyDocument)) {
+  if (personType === SENDER_PERSON_TYPE.PJ && !isValidCnpj(sender.companyDocument)) {
     return { ok: false, code: SHIPPING_EXPORT_ERROR.SENDER_DATA_REQUIRED, reason: "cnpj_required" };
   }
-  const hasDoc = sender.document.length === 11 || sender.companyDocument.length === 14;
+  const hasDoc = sender.document.length === 11 || isCnpjShape(sender.companyDocument);
   if (
     !sender.name
     || !hasDoc
@@ -303,13 +316,21 @@ export function validateSender(raw) {
   return { ok: true, sender };
 }
 
+const isCpfShape = (value) => /^\d{11}$/.test(value);
+
+/** CPF (11 dígitos) ou CNPJ canônico (numérico ou alfanumérico) do destinatário. */
+function normalizeTaxId(value) {
+  const cpf = digits(value);
+  return cpf.length === 11 && !/[A-Za-z]/.test(str(value)) ? cpf : normalizeCnpj(value);
+}
+
 /** Destinatário: o carrinho do Melhor Envio exige documento e bairro. */
 export function buildRecipient(order = {}) {
   const cliente = order.cliente && typeof order.cliente === "object" ? order.cliente : {};
   const e = cliente.endereco && typeof cliente.endereco === "object" ? cliente.endereco : {};
   const recipient = {
     name: str(cliente.nome),
-    document: digits(cliente.cpf),
+    document: normalizeTaxId(cliente.cpf),
     phone: digits(cliente.telefone),
     postalCode: normalizeCep(e.cep),
     address: str(e.rua ?? e.logradouro),
@@ -321,7 +342,7 @@ export function buildRecipient(order = {}) {
   };
   if (
     !recipient.name
-    || (recipient.document.length !== 11 && recipient.document.length !== 14)
+    || (!isCpfShape(recipient.document) && !isCnpjShape(recipient.document))
     || !isValidCep(recipient.postalCode)
     || !recipient.address
     || !recipient.number
@@ -456,9 +477,9 @@ export const SENDER_IDENTITY = { PF: "pf", PJ: "pj", AMBIGUOUS: "ambiguous", MIS
  */
 export function resolveSenderIdentity(sender) {
   const cpf = digits(sender?.document);
-  const cnpj = digits(sender?.companyDocument);
+  const cnpj = normalizeCnpj(sender?.companyDocument);
   const hasCpf = cpf.length === 11;
-  const hasCnpj = cnpj.length === 14;
+  const hasCnpj = isCnpjShape(cnpj);
   const explicit = sender?.personType;
   if (explicit === SENDER_PERSON_TYPE.PF) {
     return hasCpf
@@ -506,8 +527,8 @@ export function buildMelhorEnvioCartRequest(so) {
   const to = {
     name: so.recipient.name,
     phone: so.recipient.phone || undefined,
-    document: so.recipient.document.length === 11 ? so.recipient.document : undefined,
-    company_document: so.recipient.document.length === 14 ? so.recipient.document : undefined,
+    document: isCpfShape(so.recipient.document) ? so.recipient.document : undefined,
+    company_document: isCnpjShape(so.recipient.document) ? so.recipient.document : undefined,
     address: so.recipient.address,
     complement: so.recipient.complement || undefined,
     number: so.recipient.number,
@@ -695,7 +716,7 @@ function partyContractViolations(party, label) {
   if (hasCpf && hasCnpj) {
     out.push(`${label}.document`, `${label}.company_document`);
   } else if (hasCnpj) {
-    if (digits(p.company_document).length !== 14) out.push(`${label}.company_document`);
+    if (!isCnpjShape(p.company_document)) out.push(`${label}.company_document`);
   } else if (!hasCpf || digits(p.document).length !== 11) {
     out.push(`${label}.document`);
   }
@@ -1285,8 +1306,7 @@ const SENDER_SAVE_ERROR_BY_REASON = {
   cnpj_required: { code: SHIPPING_EXPORT_ERROR.SENDER_CNPJ_REQUIRED, message: "Informe um CNPJ válido do remetente." },
 };
 
-function maskDigits(v) {
-  const d = digits(v);
+function maskTail(d) {
   return d.length >= 4 ? `••••${d.slice(-4)}` : d ? "••••" : "";
 }
 
@@ -1410,8 +1430,8 @@ export function createShippingExportHandlers(deps) {
       superFreteExportContractVerified: SUPERFRETE_MASTERPALM_EXPORT_CONTRACT_VERIFIED,
       sender: {
         name: str(s.name),
-        documentMasked: maskDigits(s.document),
-        companyDocumentMasked: maskDigits(s.companyDocument),
+        documentMasked: maskTail(digits(s.document)),
+        companyDocumentMasked: maskTail(normalizeCnpj(s.companyDocument)),
         stateRegister: str(s.stateRegister),
         phone: str(s.phone),
         postalCode: str(s.postalCode),

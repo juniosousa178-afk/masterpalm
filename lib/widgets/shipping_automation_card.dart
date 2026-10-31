@@ -3,6 +3,7 @@
 // flags por loja e dados do remetente, gravados via Callable no backend.
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../services/shipping_export_service.dart';
 
@@ -178,12 +179,16 @@ class _ShippingAutomationCardState extends State<ShippingAutomationCard> {
     String label, {
     String? hint,
     TextInputType? keyboardType,
+    TextCapitalization textCapitalization = TextCapitalization.none,
+    List<TextInputFormatter>? inputFormatters,
   }) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: TextField(
         controller: ctrl,
         keyboardType: keyboardType,
+        textCapitalization: textCapitalization,
+        inputFormatters: inputFormatters,
         decoration: InputDecoration(
           labelText: label,
           hintText: hint,
@@ -305,13 +310,18 @@ class _ShippingAutomationCardState extends State<ShippingAutomationCard> {
                       keyboardType: TextInputType.number,
                     ),
                   if (_personType != ShippingSenderPersonType.pf)
+                    // CNPJ alfanumérico: letras e números, nunca teclado só numérico.
                     _field(
                       _companyDocumentCtrl,
-                      'CNPJ',
+                      'CNPJ (números ou letras)',
                       hint: _companyDocumentMasked.isNotEmpty
                           ? 'Cadastrado: $_companyDocumentMasked'
                           : null,
-                      keyboardType: TextInputType.number,
+                      keyboardType: TextInputType.text,
+                      textCapitalization: TextCapitalization.characters,
+                      inputFormatters: [
+                        FilteringTextInputFormatter.allow(RegExp(r'[0-9A-Za-z./\- ]')),
+                      ],
                     ),
                   if (_personType == ShippingSenderPersonType.pf &&
                           _companyDocumentMasked.isNotEmpty ||
