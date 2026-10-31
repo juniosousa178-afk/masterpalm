@@ -73,10 +73,10 @@ void main() {
       );
       expect(
         ShippingExportService.messageForErrorCode(
-          'RECIPIENT_ADDRESS_INVALID',
+          'SENDER_IDENTITY_AMBIGUOUS',
           provider: 'melhor_envio',
         ),
-        'Dado de endereço do destinatário inválido. Revise o endereço antes de tentar novamente.',
+        allOf(contains('CPF e CNPJ'), contains('Nada foi enviado')),
       );
       for (final code in [
         'PROVIDER_PAYLOAD_INVALID',

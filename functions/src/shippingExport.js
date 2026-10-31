@@ -69,7 +69,7 @@ export const SHIPPING_EXPORT_ERROR = {
   SHIPPING_DOCUMENT_DATA_REQUIRED: "SHIPPING_DOCUMENT_DATA_REQUIRED",
   SENDER_DATA_REQUIRED: "SENDER_DATA_REQUIRED",
   RECIPIENT_DATA_INCOMPLETE: "RECIPIENT_DATA_INCOMPLETE",
-  RECIPIENT_ADDRESS_INVALID: "RECIPIENT_ADDRESS_INVALID",
+  SENDER_IDENTITY_AMBIGUOUS: "SENDER_IDENTITY_AMBIGUOUS",
   PROVIDER_PAYLOAD_INVALID: "PROVIDER_PAYLOAD_INVALID",
   PROVIDER_AUTH_FAILED: "PROVIDER_AUTH_FAILED",
   PROVIDER_VALIDATION_FAILED: "PROVIDER_VALIDATION_FAILED",
@@ -398,6 +398,25 @@ export function shippingSummaryFromOrder(order, provider, quote = null) {
 // Provedores
 // ---------------------------------------------------------------------------
 
+export const SENDER_IDENTITY = { PF: "pf", PJ: "pj", AMBIGUOUS: "ambiguous", MISSING: "missing" };
+
+/**
+ * Tipo do remetente para o Melhor Envio (PF só `document`; PJ só `company_document`).
+ * O cadastro (`fretes_secrets.sender`) não tem campo explícito de tipo; regra determinística:
+ * só CPF → PF; só CNPJ → PJ; CPF e CNPJ juntos → ambíguo (falha fechado, sem escolher um).
+ * Independe de `shippingDocument`: declaração de conteúdo não torna uma PJ em PF.
+ */
+export function resolveSenderIdentity(sender) {
+  const cpf = digits(sender?.document);
+  const cnpj = digits(sender?.companyDocument);
+  const hasCpf = cpf.length === 11;
+  const hasCnpj = cnpj.length === 14;
+  if (hasCpf && hasCnpj) return { type: SENDER_IDENTITY.AMBIGUOUS };
+  if (hasCnpj) return { type: SENDER_IDENTITY.PJ, document: cnpj };
+  if (hasCpf) return { type: SENDER_IDENTITY.PF, document: cpf };
+  return { type: SENDER_IDENTITY.MISSING };
+}
+
 /**
  * `POST /api/v2/me/cart` (doc. "Inserir fretes no carrinho"): products com quantity/unitary_value
  * em string; volumes = pacote cotado; NF exige `options.invoice.key` + `from.state_register`.
@@ -405,6 +424,7 @@ export function shippingSummaryFromOrder(order, provider, quote = null) {
  */
 export function buildMelhorEnvioCartRequest(so) {
   const isInvoice = so.shippingDocument === "nota_fiscal";
+  const identity = resolveSenderIdentity(so.sender);
   const from = {
     name: so.sender.name,
     phone: so.sender.phone || undefined,
@@ -416,8 +436,8 @@ export function buildMelhorEnvioCartRequest(so) {
     state_abbr: so.sender.state,
     country_id: "BR",
     postal_code: so.sender.postalCode,
-    document: so.sender.document || undefined,
-    company_document: so.sender.companyDocument || undefined,
+    document: identity.type === SENDER_IDENTITY.PF ? identity.document : undefined,
+    company_document: identity.type === SENDER_IDENTITY.PJ ? identity.document : undefined,
     state_register: isInvoice ? so.sender.stateRegister : undefined,
   };
 
@@ -568,8 +588,31 @@ export function summarizeProviderValidationError(httpStatus, rawText) {
 /** Correios (PAC, SEDEX, Mini Envios): o carrinho aceita um único volume por requisição. */
 const MELHOR_ENVIO_SINGLE_VOLUME_SERVICES = new Set([1, 2, 17]);
 const ME_PARTY_REQUIRED = ["name", "address", "number", "district", "city", "country_id", "postal_code", "state_abbr"];
-/** Regra interna do MasterPalm (não é exigência documentada do Melhor Envio). */
+/**
+ * Regra interna de qualidade do MasterPalm (não é exigência documentada do Melhor Envio).
+ * Não bloqueia o envio: só sinaliza endereço suspeito.
+ */
 export const MASTERPALM_ADDRESS_MIN_LENGTH = { address: 3, district: 2, city: 2 };
+
+/** Faixas de CEP por UF (Correios); o Melhor Envio valida que a UF informada corresponde ao CEP. */
+const CEP_RANGES_BY_UF = {
+  SP: [[1000, 19999]], RJ: [[20000, 28999]], ES: [[29000, 29999]], MG: [[30000, 39999]],
+  BA: [[40000, 48999]], SE: [[49000, 49999]], PE: [[50000, 56999]], AL: [[57000, 57999]],
+  PB: [[58000, 58999]], RN: [[59000, 59999]], CE: [[60000, 63999]], PI: [[64000, 64999]],
+  MA: [[65000, 65999]], PA: [[66000, 68899]], AP: [[68900, 68999]], AM: [[69000, 69299], [69400, 69899]],
+  RR: [[69300, 69399]], AC: [[69900, 69999]], DF: [[70000, 72799], [73000, 73699]],
+  GO: [[72800, 72999], [73700, 76799]], RO: [[76800, 76999]], TO: [[77000, 77999]],
+  MT: [[78000, 78899]], MS: [[79000, 79999]], PR: [[80000, 87999]], SC: [[88000, 89999]],
+  RS: [[90000, 99999]],
+};
+
+export function cepMatchesUf(cep, uf) {
+  const ranges = CEP_RANGES_BY_UF[str(uf).toUpperCase()];
+  const d = digits(cep);
+  if (!ranges || d.length !== 8) return false;
+  const prefix = Number(d.slice(0, 5));
+  return ranges.some(([min, max]) => prefix >= min && prefix <= max);
+}
 
 const isPositiveInt = (v) => Number.isInteger(v) && v > 0;
 const isMoneyString = (v) => typeof v === "string" && /^\d+(\.\d{1,2})?$/.test(v);
@@ -580,26 +623,43 @@ function partyContractViolations(party, label) {
   for (const k of ME_PARTY_REQUIRED) {
     if (!str(p[k])) out.push(`${label}.${k}`);
   }
-  if (str(p.postal_code) && !/^\d{8}$/.test(str(p.postal_code))) out.push(`${label}.postal_code`);
-  if (str(p.state_abbr) && !/^[A-Z]{2}$/.test(str(p.state_abbr))) out.push(`${label}.state_abbr`);
-  const cpf = digits(p.document);
-  const cnpj = digits(p.company_document);
-  if (cpf.length !== 11 && cnpj.length !== 14) out.push(`${label}.document`);
+  const cepOk = /^\d{8}$/.test(str(p.postal_code));
+  const ufOk = /^[A-Z]{2}$/.test(str(p.state_abbr));
+  if (str(p.postal_code) && !cepOk) out.push(`${label}.postal_code`);
+  if (str(p.state_abbr) && !ufOk) out.push(`${label}.state_abbr`);
+  if (cepOk && ufOk && !cepMatchesUf(p.postal_code, p.state_abbr)) out.push(`${label}.state_abbr`);
+  const hasCpf = "document" in p;
+  const hasCnpj = "company_document" in p;
+  if (hasCpf && hasCnpj) {
+    out.push(`${label}.document`, `${label}.company_document`);
+  } else if (hasCnpj) {
+    if (digits(p.company_document).length !== 14) out.push(`${label}.company_document`);
+  } else if (!hasCpf || digits(p.document).length !== 11) {
+    out.push(`${label}.document`);
+  }
   return out;
 }
 
-function partyQualityViolations(party, label) {
-  const p = party && typeof party === "object" ? party : {};
-  return Object.entries(MASTERPALM_ADDRESS_MIN_LENGTH)
-    .filter(([k, min]) => str(p[k]) && str(p[k]).length < min)
-    .map(([k]) => `${label}.${k}`);
+/**
+ * Sinaliza (sem bloquear) endereço curto pela regra interna do MasterPalm.
+ * Não há exigência documentada do Melhor Envio para esses tamanhos.
+ */
+export function assessMasterPalmAddressQuality(body) {
+  const b = body && typeof body === "object" ? body : {};
+  const suspicious = [];
+  for (const label of ["to", "from"]) {
+    const p = b[label] && typeof b[label] === "object" ? b[label] : {};
+    for (const [k, min] of Object.entries(MASTERPALM_ADDRESS_MIN_LENGTH)) {
+      if (str(p[k]) && str(p[k]).length < min) suspicious.push(`${label}.${k}`);
+    }
+  }
+  return { suspicious: suspicious.sort() };
 }
 
 /**
- * Checagem do corpo do `POST /api/v2/me/cart` antes de enviar.
- * A. `provider_contract`: o que a documentação do Melhor Envio declara (campos obrigatórios,
- *    documento PF/PJ, products completo para a DC-e, volume único nos Correios, NF x declaração).
- * B. `masterpalm_quality`: regra interna de qualidade (endereço curto demais), não do provedor.
+ * Checagem do corpo do `POST /api/v2/me/cart` antes de enviar, só com regras do contrato
+ * documentado do Melhor Envio: campos obrigatórios e tipos, documento PF/PJ exclusivo,
+ * UF compatível com o CEP, products completo (DC-e), volume único nos Correios, NF x declaração.
  */
 export function validateMelhorEnvioCartRequest(body) {
   const b = body && typeof body === "object" ? body : {};
@@ -639,23 +699,14 @@ export function validateMelhorEnvioCartRequest(body) {
     if (!stateRegister || stateRegister === "ISENTO") contract.push("from.state_register");
   }
 
-  const unique = (xs) => [...new Set(xs)].sort();
   if (contract.length > 0) {
-    const fieldPaths = unique(contract);
+    const fieldPaths = [...new Set(contract)].sort();
     const code = fieldPaths.every((f) => f.startsWith("to."))
       ? SHIPPING_EXPORT_ERROR.RECIPIENT_DATA_INCOMPLETE
       : fieldPaths.every((f) => f.startsWith("from."))
         ? SHIPPING_EXPORT_ERROR.SENDER_DATA_REQUIRED
         : SHIPPING_EXPORT_ERROR.PROVIDER_PAYLOAD_INVALID;
     return { ok: false, code, rule: "provider_contract", fieldPaths };
-  }
-
-  const quality = unique([...partyQualityViolations(b.to, "to"), ...partyQualityViolations(b.from, "from")]);
-  if (quality.length > 0) {
-    const code = quality.some((f) => f.startsWith("to."))
-      ? SHIPPING_EXPORT_ERROR.RECIPIENT_ADDRESS_INVALID
-      : SHIPPING_EXPORT_ERROR.SENDER_DATA_REQUIRED;
-    return { ok: false, code, rule: "masterpalm_quality", fieldPaths: quality };
   }
   return { ok: true };
 }
@@ -1024,6 +1075,20 @@ export async function exportShippingOrder({
     return finish({ status: SHIPPING_EXPORT_STATUS.FAILED, errorCode: built.code });
   }
   if (provider === SHIPPING_PROVIDER.MELHOR_ENVIO) {
+    if (resolveSenderIdentity(built.shippingOrder.sender).type === SENDER_IDENTITY.AMBIGUOUS) {
+      const fieldPaths = ["from.company_document", "from.document"];
+      return finish({
+        status: SHIPPING_EXPORT_STATUS.FAILED,
+        errorCode: SHIPPING_EXPORT_ERROR.SENDER_IDENTITY_AMBIGUOUS,
+        errorDetails: {
+          source: "preflight",
+          rule: "provider_contract",
+          fieldPaths,
+          errorCount: fieldPaths.length,
+          errorClass: "provider_contract",
+        },
+      });
+    }
     const preflight = validateMelhorEnvioCartRequest(buildMelhorEnvioCartRequest(built.shippingOrder));
     if (!preflight.ok) {
       return finish({

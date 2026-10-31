@@ -95,8 +95,9 @@ class ShippingExportService {
         return 'Para nota fiscal, informe a chave da NF no pedido e a inscrição estadual do remetente; ou use declaração de conteúdo.';
       case 'RECIPIENT_DATA_INCOMPLETE':
         return 'Os dados de entrega do cliente estão incompletos (CPF, número ou bairro).';
-      case 'RECIPIENT_ADDRESS_INVALID':
-        return 'Dado de endereço do destinatário inválido. Revise o endereço antes de tentar novamente.';
+      case 'SENDER_IDENTITY_AMBIGUOUS':
+        return 'O remetente tem CPF e CNPJ cadastrados, mas o $label aceita só um (pessoa física ou jurídica). '
+            'Nada foi enviado. Fale com o suporte MasterPalm para definir o tipo do remetente.';
       case 'PROVIDER_PAYLOAD_INVALID':
         return 'Os dados do envio não atendem às exigências do $label. Confira o pedido e o remetente.';
       case 'SHIPPING_QUOTE_MISSING':

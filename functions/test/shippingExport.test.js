@@ -31,6 +31,10 @@ import {
   sanitizeProductName,
   summarizeProviderValidationError,
   validateMelhorEnvioCartRequest,
+  assessMasterPalmAddressQuality,
+  cepMatchesUf,
+  resolveSenderIdentity,
+  SENDER_IDENTITY,
   MASTERPALM_ADDRESS_MIN_LENGTH,
 } from "../src/shippingExport.js";
 import { SHIPPING_QUOTE_ERROR, SHIPPING_QUOTE_RETENTION_MS } from "../src/shippingQuoteReceipt.js";
@@ -1125,32 +1129,47 @@ describe("Melhor Envio — checagem do carrinho antes do POST", () => {
     assert.deepEqual(validateMelhorEnvioCartRequest(cep).fieldPaths, ["to.postal_code"]);
   });
 
-  it("endereço curto é regra interna do MasterPalm (não do provedor)", () => {
+  it("UF precisa corresponder ao CEP (regra documentada do carrinho)", () => {
+    const b = meBody();
+    b.to.state_abbr = "SP";
+    const r = validateMelhorEnvioCartRequest(b);
+    assert.equal(r.rule, "provider_contract");
+    assert.deepEqual(r.fieldPaths, ["to.state_abbr"]);
+    assert.equal(cepMatchesUf("20040020", "RJ"), true);
+    assert.equal(cepMatchesUf("01310100", "SP"), true);
+    assert.equal(cepMatchesUf("69301000", "RR"), true);
+    assert.equal(cepMatchesUf("69301000", "AM"), false);
+    assert.equal(cepMatchesUf("70040010", "DF"), true);
+    assert.equal(cepMatchesUf("74000000", "GO"), true);
+  });
+
+  it("rua com 1 caractere NÃO é bloqueada nesta release (mínimo não documentado); só sinalizada", () => {
     assert.deepEqual(MASTERPALM_ADDRESS_MIN_LENGTH, { address: 3, district: 2, city: 2 });
     const b = meBody();
     b.to.address = "R";
-    const r = validateMelhorEnvioCartRequest(b);
-    assert.equal(r.rule, "masterpalm_quality");
-    assert.equal(r.code, SHIPPING_EXPORT_ERROR.RECIPIENT_ADDRESS_INVALID);
-    assert.deepEqual(r.fieldPaths, ["to.address"]);
-    b.to.address = "Rua";
-    assert.equal(validateMelhorEnvioCartRequest(b).ok, true);
+    assert.deepEqual(validateMelhorEnvioCartRequest(b), { ok: true });
+    assert.deepEqual(assessMasterPalmAddressQuality(b), { suspicious: ["to.address"] });
+    assert.deepEqual(assessMasterPalmAddressQuality(meBody()), { suspicious: [] });
   });
 
-  it("endereço inválido falha antes do POST, sem PII, e só o fluxo autorizado tenta de novo", async () => {
+  it("rua com 1 caractere segue para o provedor (um POST)", async () => {
     const shortStreet = order();
     shortStreet.cliente.endereco.rua = "R";
     const db = newDb({ ...storeDocs(), ...marker() });
-    const first = makeFetch();
-    const res = await runPaid({ db, fetchImpl: first, o: shortStreet });
-    assert.equal(res.status, SHIPPING_EXPORT_STATUS.FAILED);
-    assert.equal(res.lastErrorCode, SHIPPING_EXPORT_ERROR.RECIPIENT_ADDRESS_INVALID);
-    assert.equal(first.calls.length, 0, "nenhum POST");
-    assert.deepEqual(exportDoc(db).lastErrorDetails, {
-      source: "preflight", rule: "masterpalm_quality", fieldPaths: ["to.address"], errorCount: 1, errorClass: "masterpalm_quality",
-    });
-    assertNoPii(exportDoc(db), "ledger");
+    const fetchImpl = makeFetch();
+    const res = await runPaid({ db, fetchImpl, o: shortStreet });
+    assert.equal(res.status, SHIPPING_EXPORT_STATUS.EXPORTED);
+    assert.equal(fetchImpl.posts().length, 1);
+    assert.equal(fetchImpl.posts()[0].body.to.address, "R");
+  });
 
+  it("422 do provedor: gatilho automático não repete; só o retry do admin da loja tenta de novo", async () => {
+    const shortStreet = order();
+    shortStreet.cliente.endereco.rua = "R";
+    const db = newDb({ ...storeDocs(), ...marker() });
+    await runPaid({ db, fetchImpl: makeFetch({ post: { status: 422, body: { errors: { "to.address": ["x"] } } } }), o: shortStreet });
+    assert.equal(exportDoc(db).status, SHIPPING_EXPORT_STATUS.FAILED);
+    assert.deepEqual(exportDoc(db).lastErrorDetails.fieldPaths, ["to.address"]);
     const auto = makeFetch();
     await runPaid({ db, fetchImpl: auto, o: shortStreet });
     assert.equal(auto.calls.length, 0, "gatilho automático não repete");
@@ -1160,13 +1179,16 @@ describe("Melhor Envio — checagem do carrinho antes do POST", () => {
       (e) => e.code === "permission-denied",
     );
     assert.equal(outsider.calls.length, 0);
+    const admin = makeFetch();
+    assert.equal((await retryCallable(db, admin)).status, SHIPPING_EXPORT_STATUS.EXPORTED);
+    assert.equal(admin.posts().length, 1);
   });
 
   it("retry lê o endereço atual do pedido: rua corrigida (mesmo CEP) vai no novo POST", async () => {
     const shortStreet = order();
     shortStreet.cliente.endereco.rua = "R";
     const db = newDb({ ...storeDocs(), ...marker() });
-    await runPaid({ db, fetchImpl: makeFetch(), o: shortStreet });
+    await runPaid({ db, fetchImpl: makeFetch({ post: { status: 422, body: {} } }), o: shortStreet });
     const fixed = orderDoc(db);
     db.docs.set(`lojas/${STORE_A}/pre_pedidos/${ORDER}`, {
       ...fixed, cliente: { ...fixed.cliente, endereco: { ...fixed.cliente.endereco, rua: "Av Rio Branco" } },
@@ -1186,7 +1208,7 @@ describe("Melhor Envio — checagem do carrinho antes do POST", () => {
     const shortStreet = order();
     shortStreet.cliente.endereco.rua = "R";
     const db = newDb({ ...storeDocs(), ...marker() });
-    await runPaid({ db, fetchImpl: makeFetch(), o: shortStreet });
+    await runPaid({ db, fetchImpl: makeFetch({ post: { status: 422, body: {} } }), o: shortStreet });
     const cur = orderDoc(db);
     db.docs.set(`lojas/${STORE_A}/pre_pedidos/${ORDER}`, {
       ...cur, cliente: { ...cur.cliente, endereco: { ...cur.cliente.endereco, rua: "Rua Nova", cep: "01001000" } },
@@ -1195,5 +1217,84 @@ describe("Melhor Envio — checagem do carrinho antes do POST", () => {
     const res = await retryCallable(db, fetchImpl);
     assert.equal(res.errorCode, SHIPPING_QUOTE_ERROR.DESTINATION_MISMATCH);
     assert.equal(fetchImpl.calls.length, 0);
+  });
+});
+
+describe("Melhor Envio — identidade do remetente (PF/PJ)", () => {
+  const CPF_REMETENTE = "52998224725";
+  const SENDER_PF = { ...SENDER, name: "Ana Remetente", companyDocument: "", document: CPF_REMETENTE };
+  const SENDER_BOTH = { ...SENDER, document: CPF_REMETENTE };
+
+  it("regra determinística: só CPF → PF; só CNPJ → PJ; os dois → ambíguo; nenhum → ausente", () => {
+    assert.equal(resolveSenderIdentity(SENDER_PF).type, SENDER_IDENTITY.PF);
+    assert.equal(resolveSenderIdentity(SENDER).type, SENDER_IDENTITY.PJ);
+    assert.equal(resolveSenderIdentity(SENDER_BOTH).type, SENDER_IDENTITY.AMBIGUOUS);
+    assert.equal(resolveSenderIdentity({}).type, SENDER_IDENTITY.MISSING);
+  });
+
+  it("PF: envia só from.document (sem company_document)", () => {
+    const body = meBody({ sender: SENDER_PF });
+    assert.equal(body.from.document, CPF_REMETENTE);
+    assert.equal("company_document" in body.from, false);
+    assert.deepEqual(validateMelhorEnvioCartRequest(body), { ok: true });
+  });
+
+  it("PJ: envia só from.company_document (sem document)", () => {
+    const body = meBody();
+    assert.equal(body.from.company_document, "12345678000190");
+    assert.equal("document" in body.from, false);
+    assert.deepEqual(validateMelhorEnvioCartRequest(body), { ok: true });
+  });
+
+  it("PJ não comercial (declaração de conteúdo): non_commercial=true, sem invoice e sem IE inventada", () => {
+    const body = meBody();
+    assert.equal(body.options.non_commercial, true);
+    assert.equal("invoice" in body.options, false);
+    assert.equal("state_register" in body.from, false);
+    assert.equal("economic_activity_code" in body.from, false);
+    assert.equal(validateMelhorEnvioCartRequest(body).ok, true);
+  });
+
+  it("checagem recusa CPF e CNPJ juntos no mesmo lado", () => {
+    const body = meBody();
+    body.from.document = CPF_REMETENTE;
+    const r = validateMelhorEnvioCartRequest(body);
+    assert.equal(r.code, SHIPPING_EXPORT_ERROR.SENDER_DATA_REQUIRED);
+    assert.deepEqual(r.fieldPaths, ["from.company_document", "from.document"]);
+    const to = meBody();
+    to.to.company_document = "12345678000190";
+    assert.deepEqual(validateMelhorEnvioCartRequest(to).fieldPaths, ["to.company_document", "to.document"]);
+  });
+
+  it("cadastro com CPF e CNPJ: falha fechado antes do POST, sem escolher um, sem PII", async () => {
+    const db = newDb({ ...storeDocs({ sender: SENDER_BOTH }), ...marker() });
+    const fetchImpl = makeFetch();
+    const res = await runPaid({ db, fetchImpl });
+    assert.equal(res.status, SHIPPING_EXPORT_STATUS.FAILED);
+    assert.equal(res.lastErrorCode, SHIPPING_EXPORT_ERROR.SENDER_IDENTITY_AMBIGUOUS);
+    assert.equal(fetchImpl.calls.length, 0, "nenhum POST");
+    assert.deepEqual(exportDoc(db).lastErrorDetails, {
+      source: "preflight", rule: "provider_contract", fieldPaths: ["from.company_document", "from.document"],
+      errorCount: 2, errorClass: "provider_contract",
+    });
+    assertNoPii(exportDoc(db), "ledger");
+    assert.ok(!JSON.stringify(exportDoc(db)).includes(CPF_REMETENTE));
+    assert.ok(!JSON.stringify(orderDoc(db).shipping).includes(CPF_REMETENTE));
+  });
+
+  it("ambíguo continua bloqueado no retry autorizado (sem POST)", async () => {
+    const db = newDb({ ...storeDocs({ sender: SENDER_BOTH }), ...marker() });
+    await runPaid({ db, fetchImpl: makeFetch() });
+    const fetchImpl = makeFetch();
+    const res = await retryCallable(db, fetchImpl);
+    assert.equal(res.errorCode, SHIPPING_EXPORT_ERROR.SENDER_IDENTITY_AMBIGUOUS);
+    assert.equal(fetchImpl.calls.length, 0);
+  });
+
+  it("SuperFrete não é afetado pela regra de identidade do Melhor Envio", () => {
+    const src = readFileSync(new URL("../src/shippingExport.js", import.meta.url), "utf8");
+    const sf = src.slice(src.indexOf("export function buildSuperFreteCartRequest"), src.indexOf("/** Caminho de campo do provedor"));
+    assert.match(sf, /document: so\.sender\.companyDocument \|\| so\.sender\.document/);
+    assert.ok(!sf.includes("resolveSenderIdentity"));
   });
 });
