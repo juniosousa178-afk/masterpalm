@@ -14,7 +14,7 @@ Map<String, dynamic> _order({
   String provider = 'melhor_envio',
   String? errorCode = 'PROVIDER_VALIDATION_FAILED',
   bool? addressCorrectionRequired,
-  String rua = 'R',
+  String rua = 'Av Rio Branco',
 }) =>
     {
       'id': 'pedido-1',
@@ -265,6 +265,96 @@ void main() {
     });
   });
 
+  group('ledger antigo (sem marca do servidor): endereço atual avaliado na hora', () {
+    testWidgets('caso Nathy: falha 422 antiga + rua com 1 caractere → correção imediata, sem "Tentar novamente"',
+        (tester) async {
+      var retries = 0;
+      await _pump(
+        tester,
+        _order(rua: 'R'),
+        onRetry: ({resolution}) async {
+          retries++;
+          return {'ok': false};
+        },
+      );
+      expect(_prompt, findsOneWidget);
+      expect(find.text('Corrija o endereço de entrega para tentar novamente.'), findsOneWidget);
+      expect(find.widgetWithText(FilledButton, 'Corrigir endereço'), findsOneWidget);
+      expect(_retryButton, findsNothing);
+      expect(retries, 0, reason: 'nenhum retry bloqueado só para atualizar a tela');
+    });
+
+    testWidgets('ledger antigo + bairro ou cidade curtos (ou vazios) → mesmo estado de correção', (tester) async {
+      for (final endereco in [
+        {'rua': 'Av Rio Branco', 'bairro': 'C', 'cidade': 'Rio de Janeiro'},
+        {'rua': 'Av Rio Branco', 'bairro': 'Centro', 'cidade': ''},
+      ]) {
+        final o = _order();
+        final cliente = Map<String, dynamic>.from(o['cliente'] as Map);
+        cliente['endereco'] = <String, dynamic>{...cliente['endereco'] as Map, ...endereco};
+        await _pump(tester, {...o, 'cliente': cliente});
+        await tester.pumpAndSettle();
+        expect(_prompt, findsOneWidget, reason: '$endereco');
+        expect(_retryButton, findsNothing, reason: '$endereco');
+      }
+    });
+
+    testWidgets('ledger antigo + endereço atual válido → "Tentar novamente" disponível (servidor decide)',
+        (tester) async {
+      await _pump(tester, _order());
+      expect(_prompt, findsNothing);
+      expect(_retryButton, findsOneWidget);
+      expect(find.widgetWithText(OutlinedButton, 'Corrigir endereço'), findsOneWidget);
+    });
+
+    testWidgets('caso Nathy: corrige a rua (mesmo CEP) sem releitura → libera um "Tentar novamente"',
+        (tester) async {
+      await _pump(
+        tester,
+        _order(rua: 'R'),
+        onSaveAddress: (address) async =>
+            {'ok': true, 'changedFields': ['street'], 'quoteValid': true, 'quoteErrorCode': null},
+      );
+      expect(_retryButton, findsNothing);
+      await tester.tap(_fixButton);
+      await tester.pumpAndSettle();
+      await _fillStreet(tester, 'Avenida Rio Branco');
+      await tester.tap(find.byKey(const Key('delivery-address-save')));
+      await tester.pumpAndSettle();
+      expect(_prompt, findsNothing);
+      expect(_retryButton, findsOneWidget);
+    });
+
+    testWidgets('dado inalterado fora do endereço → sem "Tentar novamente" e sem pedir correção de endereço',
+        (tester) async {
+      const msg = 'Os dados recusados pelo provedor de frete ainda não foram alterados. '
+          'Corrija o pedido ou o remetente antes de tentar novamente.';
+      await _pump(tester, _order(), onRetry: ({resolution}) async => {
+            'ok': false,
+            'message': msg,
+            'errorCode': 'SHIPPING_RETRY_DATA_UNCHANGED',
+          });
+      await tester.tap(_retryButton);
+      await tester.pumpAndSettle();
+      expect(_retryButton, findsNothing);
+      expect(_prompt, findsNothing);
+      expect(find.text(msg), findsOneWidget);
+    });
+
+    test('regra do endereço salvo: mesma leitura do servidor (rua, logradouro de reserva)', () {
+      expect(DeliveryAddressQuality.orderAddressNeedsCorrection(
+          {'rua': 'R', 'bairro': 'Centro', 'cidade': 'Rio'}), isTrue);
+      expect(DeliveryAddressQuality.orderAddressNeedsCorrection(
+          {'rua': 'Rua', 'bairro': 'Vl', 'cidade': 'Rio'}), isFalse);
+      expect(DeliveryAddressQuality.orderAddressNeedsCorrection(
+          {'logradouro': 'Rua das Flores', 'bairro': 'Centro', 'cidade': 'Rio'}), isFalse);
+      expect(DeliveryAddressQuality.orderAddressNeedsCorrection(
+          {'rua': 'Rua A', 'bairro': '', 'cidade': 'Rio'}), isTrue);
+      expect(DeliveryAddressQuality.orderAddressNeedsCorrection(null), isFalse,
+          reason: 'sem bloco de endereço o servidor decide');
+    });
+  });
+
   group('diálogo de correção', () {
     testWidgets('rua com 1 ou 2 caracteres → erro no campo e nada é enviado', (tester) async {
       var calls = 0;
@@ -392,6 +482,8 @@ void main() {
       final screen = File('lib/screens/pre_pedidos_screen.dart').readAsStringSync();
       expect(screen, contains('onSaveAddress: (address) => ShippingExportService.updateDeliveryAddress('));
       expect(screen, contains("export['addressCorrectionRequired'] == true"));
+      expect(screen, contains('DeliveryAddressQuality.orderAddressNeedsCorrection('),
+          reason: 'card da lista avalia o endereço atual (ledger antigo)');
     });
   });
 }

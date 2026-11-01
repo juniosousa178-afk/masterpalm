@@ -685,6 +685,8 @@ export const RECIPIENT_ADDRESS_INVALID_MESSAGE =
   "Endereço de entrega incompleto. Corrija os dados do destinatário antes de tentar novamente.";
 export const SHIPPING_RETRY_DATA_UNCHANGED_MESSAGE =
   "Os dados rejeitados pelo Melhor Envio ainda não foram alterados. Corrija o endereço antes de tentar novamente.";
+export const SHIPPING_RETRY_FIELDS_UNCHANGED_MESSAGE =
+  "Os dados recusados pelo provedor de frete ainda não foram alterados. Corrija o pedido ou o remetente antes de tentar novamente.";
 
 export function meaningfulLength(value) {
   return (String(value ?? "").match(/[\p{L}\p{N}]/gu) ?? []).length;
@@ -710,6 +712,21 @@ export function validateRecipientAddressQuality(recipient) {
 const RECIPIENT_ADDRESS_FIELD_PATHS = new Set([
   "to.address", "to.number", "to.complement", "to.district", "to.city", "to.state_abbr", "to.postal_code",
 ]);
+
+/** Raízes da requisição de carrinho (Melhor Envio e SuperFrete) que identificam um campo enviado. */
+const PROVIDER_PAYLOAD_ROOTS = new Set([
+  "service", "from", "to", "products", "volumes", "volume", "options", "package", "platform", "tag",
+]);
+
+/**
+ * O provedor apontou ao menos um campo da requisição (`to.address`, `products.0.name`).
+ * Erro genérico (sem campos ou só chaves como `message`) não conta: sem campo apontado,
+ * não se exige mudança de dado para o lojista tentar de novo.
+ */
+export function hasSpecificProviderFieldPaths(fieldPaths) {
+  return Array.isArray(fieldPaths)
+    && fieldPaths.some((p) => typeof p === "string" && PROVIDER_PAYLOAD_ROOTS.has(p.split(".")[0]));
+}
 
 /** Falha que só se resolve corrigindo o endereço de entrega do pedido. */
 export function requiresAddressCorrection(errorCode, fieldPaths) {
@@ -1029,10 +1046,12 @@ export async function reserveShippingExport({
     if (existing && !isRetry) {
       return { action: "skip", reason: "already_attempted", record: existing, operationId };
     }
-    // O provedor já recusou exatamente esta requisição: sem dado novo, não há novo POST.
+    // O provedor recusou campos específicos desta mesma requisição: sem dado novo, não há novo POST.
+    // Recusa genérica fica só com os limites do retry manual (admin, rate limit, lease).
     if (
       status === SHIPPING_EXPORT_STATUS.FAILED
       && existing?.lastErrorCode === SHIPPING_EXPORT_ERROR.PROVIDER_VALIDATION_FAILED
+      && hasSpecificProviderFieldPaths(existing?.lastErrorDetails?.fieldPaths)
       && payloadFingerprint
       && existing?.lastPayloadFingerprint === payloadFingerprint
     ) {
@@ -1577,10 +1596,12 @@ export function createShippingExportHandlers(deps) {
       actorUid: uid,
     });
     if (result.reason === "retry_data_unchanged") {
-      throw new HttpsError("failed-precondition", SHIPPING_RETRY_DATA_UNCHANGED_MESSAGE, {
-        code: SHIPPING_EXPORT_ERROR.SHIPPING_RETRY_DATA_UNCHANGED,
-        addressCorrectionRequired: result.addressCorrectionRequired === true,
-      });
+      const addressCorrectionRequired = result.addressCorrectionRequired === true;
+      throw new HttpsError(
+        "failed-precondition",
+        addressCorrectionRequired ? SHIPPING_RETRY_DATA_UNCHANGED_MESSAGE : SHIPPING_RETRY_FIELDS_UNCHANGED_MESSAGE,
+        { code: SHIPPING_EXPORT_ERROR.SHIPPING_RETRY_DATA_UNCHANGED, addressCorrectionRequired },
+      );
     }
     return {
       ok: result.ok === true,

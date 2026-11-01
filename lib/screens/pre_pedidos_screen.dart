@@ -6,6 +6,7 @@ import 'package:hive/hive.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../core/combo_configuravel_resumo.dart';
+import '../core/delivery_address_quality.dart';
 import '../core/firestore_dynamic_map.dart';
 import '../core/hive_box_names.dart';
 import '../core/logger.dart';
@@ -2355,11 +2356,14 @@ class _PrePedidosScreenState extends State<PrePedidosScreen>
     final shipping = prePedido['shipping'];
     final provider = shipping is Map ? shipping['provider']?.toString() : null;
     final export = shipping is Map ? shipping['export'] : null;
+    final cliente = prePedido['cliente'];
     final texto = ShippingExportService.cardAttentionText(
       _shippingExportStatus(prePedido),
       provider: provider,
       addressCorrectionRequired:
-          export is Map && export['addressCorrectionRequired'] == true,
+          (export is Map && export['addressCorrectionRequired'] == true) ||
+              DeliveryAddressQuality.orderAddressNeedsCorrection(
+                  cliente is Map ? cliente['endereco'] : null),
     );
     if (texto == null) return const SizedBox.shrink();
     return Container(

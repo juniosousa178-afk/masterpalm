@@ -5,6 +5,7 @@
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../core/delivery_address_quality.dart';
 import '../core/logger.dart';
 import '../services/shipping_export_service.dart';
 import 'delivery_address_edit_dialog.dart';
@@ -54,6 +55,9 @@ class _ShippingExportPanelState extends State<ShippingExportPanel> {
   /// O servidor recusou o retry porque o dado rejeitado não mudou.
   bool _retryDataUnchanged = false;
 
+  /// O dado rejeitado e inalterado é o endereço de entrega.
+  bool _retryDataUnchangedAddress = false;
+
   /// CEP corrigido não confere com a cotação: reenviar falharia sem nova cotação.
   bool _quoteInvalidAfterEdit = false;
 
@@ -65,6 +69,7 @@ class _ShippingExportPanelState extends State<ShippingExportPanel> {
       _unconfirmed = false;
       _notice = null;
       _retryDataUnchanged = false;
+      _retryDataUnchangedAddress = false;
       _quoteInvalidAfterEdit = false;
     }
   }
@@ -116,11 +121,15 @@ class _ShippingExportPanelState extends State<ShippingExportPanel> {
     String? notice;
     var unconfirmed = false;
     var dataUnchanged = false;
+    var dataUnchangedAddress = false;
     if (status.isNotEmpty) {
       _applyExport(status, res['errorCode'], res['addressCorrectionRequired'] == true);
     } else if (res['errorCode'] == 'SHIPPING_RETRY_DATA_UNCHANGED') {
       dataUnchanged = true;
-      notice = ShippingExportService.retryDataUnchangedMessage;
+      dataUnchangedAddress = res['addressCorrectionRequired'] == true;
+      notice = dataUnchangedAddress
+          ? ShippingExportService.retryDataUnchangedMessage
+          : (res['message'] ?? ShippingExportService.retryDataUnchangedMessage).toString();
     } else {
       final reloaded = await _reload();
       if (!mounted) return;
@@ -136,11 +145,31 @@ class _ShippingExportPanelState extends State<ShippingExportPanel> {
       _busy = false;
       _unconfirmed = unconfirmed;
       _retryDataUnchanged = dataUnchanged;
+      _retryDataUnchangedAddress = dataUnchangedAddress;
       _notice = notice;
     });
   }
 
-  void _clearAddressCorrectionLocally() {
+  /// Sem releitura do pedido: aplica localmente o endereço salvo pelo servidor.
+  void _applySavedAddressLocally(Map<String, String> address) {
+    final cliente = _map(_order['cliente']);
+    final endereco = _map(cliente['endereco']);
+    const keys = {
+      'street': 'rua',
+      'number': 'numero',
+      'complement': 'complemento',
+      'district': 'bairro',
+      'city': 'cidade',
+      'state': 'estado',
+      'postalCode': 'cep',
+    };
+    keys.forEach((from, to) {
+      final v = address[from];
+      if (v != null) endereco[to] = v;
+    });
+    cliente['endereco'] = endereco;
+    _order = {..._order, 'cliente': cliente};
+
     final shipping = _map(_order['shipping']);
     final export = _map(shipping['export']);
     if (export.isEmpty) return;
@@ -152,10 +181,14 @@ class _ShippingExportPanelState extends State<ShippingExportPanel> {
     final save = widget.onSaveAddress;
     if (_busy || save == null) return;
     final cliente = _map(_order['cliente']);
+    Map<String, String>? sent;
     final res = await DeliveryAddressEditDialog.show(
       context,
       endereco: _map(cliente['endereco']),
-      onSave: save,
+      onSave: (address) {
+        sent = address;
+        return save(address);
+      },
     );
     if (res == null || !mounted) return;
     final changed = res['changedFields'] is List && (res['changedFields'] as List).isNotEmpty;
@@ -166,13 +199,15 @@ class _ShippingExportPanelState extends State<ShippingExportPanel> {
     setState(() => _busy = true);
     final reloaded = await _reload();
     if (!mounted) return;
-    if (!reloaded) _clearAddressCorrectionLocally();
+    final saved = sent;
+    if (!reloaded && saved != null) _applySavedAddressLocally(saved);
     final quoteMismatch = res['quoteValid'] == false &&
         res['quoteErrorCode'] == 'SHIPPING_QUOTE_DESTINATION_MISMATCH';
     final painel = provider == 'superfrete' ? 'da SuperFrete' : 'do Melhor Envio';
     setState(() {
       _busy = false;
       _retryDataUnchanged = false;
+      _retryDataUnchangedAddress = false;
       _quoteInvalidAfterEdit = res['quoteValid'] == false;
       _notice = quoteMismatch
           ? 'Endereço salvo. O CEP mudou e não confere mais com a cotação do frete: '
@@ -246,10 +281,17 @@ class _ShippingExportPanelState extends State<ShippingExportPanel> {
       provider: provider,
       reconciledManually: exportState['reconciledManually'] == true,
     );
+    // Ledger antigo não tem a marca do servidor: o endereço atual do pedido é
+    // avaliado com a mesma regra interna (o servidor valida de novo no retry).
+    final addressNeedsCorrection = DeliveryAddressQuality.orderAddressNeedsCorrection(
+        _map(_order['cliente'])['endereco']);
     final correctionRequired = status == 'failed' &&
-        (exportState['addressCorrectionRequired'] == true || _retryDataUnchanged);
+        (exportState['addressCorrectionRequired'] == true ||
+            addressNeedsCorrection ||
+            _retryDataUnchangedAddress);
     final showRetry = !_unconfirmed &&
         !_quoteInvalidAfterEdit &&
+        !_retryDataUnchanged &&
         ShippingExportService.showRetry(
           canManage: widget.canManage,
           orderStatus: _order['status'],

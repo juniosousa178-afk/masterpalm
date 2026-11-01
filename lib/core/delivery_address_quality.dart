@@ -40,4 +40,16 @@ class DeliveryAddressQuality {
     }
     return out;
   }
+
+  /// Endereço salvo no pedido (`cliente.endereco`) que o servidor recusaria
+  /// antes de chamar o provedor: rua, bairro ou cidade vazios ou curtos demais.
+  /// Mesma leitura de `buildRecipient` (`rua`, com `logradouro` de reserva).
+  /// Sem bloco de endereço no pedido não há o que avaliar: o servidor decide.
+  static bool orderAddressNeedsCorrection(Object? endereco) {
+    if (endereco is! Map) return false;
+    String text(Object? v) => (v ?? '').toString();
+    return meaningfulLength(text(endereco['rua'] ?? endereco['logradouro'])) < minStreet ||
+        meaningfulLength(text(endereco['bairro'])) < minDistrict ||
+        meaningfulLength(text(endereco['cidade'])) < minCity;
+  }
 }

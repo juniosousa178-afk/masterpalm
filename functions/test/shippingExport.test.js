@@ -47,6 +47,8 @@ import {
   validateDeliveryAddressInput,
   shippingPayloadFingerprint,
   requiresAddressCorrection,
+  hasSpecificProviderFieldPaths,
+  SHIPPING_RETRY_FIELDS_UNCHANGED_MESSAGE,
   SHIPPING_AUDIT_COL,
 } from "../src/shippingExport.js";
 import { createMelhorEnvioHandlers } from "../src/melhorEnvioIntegration.js";
@@ -1695,13 +1697,13 @@ function shippingOrderFor(o, sender = SENDER) {
   return built.shippingOrder;
 }
 
-async function seed422(o = order()) {
+async function seed422(o = order(), post = ME_422_ADDRESS) {
   const db = newDb({ ...storeDocs({ flag: false }), ...marker() });
   db.docs.set(`lojas/${STORE_A}/config/fretes_secrets`, {
     ...db.docs.get(`lojas/${STORE_A}/config/fretes_secrets`),
     automation: { shippingAutoExportMelhorEnvio: true },
   });
-  await runPaid({ db, o, fetchImpl: makeFetch({ post: ME_422_ADDRESS }) });
+  await runPaid({ db, o, fetchImpl: makeFetch({ post }) });
   const s = db.docs.get(`lojas/${STORE_A}/config/fretes_secrets`);
   db.docs.set(`lojas/${STORE_A}/config/fretes_secrets`, { ...s, automation: { shippingAutoExportMelhorEnvio: false } });
   assert.equal(exportDoc(db).status, SHIPPING_EXPORT_STATUS.FAILED);
@@ -1805,6 +1807,29 @@ describe("regra interna de endereço (MasterPalm) — bloqueante", () => {
     const again = makeFetch();
     for (let i = 0; i < 3; i++) await retryCallable(db, again);
     assert.equal(again.calls.length, 0, "toques repetidos com endereço inválido nunca chegam ao provedor");
+  });
+
+  it("falha 422 antiga (sem fingerprint) com endereço atual válido → retry segue os gates normais, um POST", async () => {
+    const db = newDb({ ...storeDocs({ flag: false }), ...marker() });
+    db.docs.set(ORDER_PATH, { ...paidAfter(order()), status: "confirmado" });
+    db.docs.set(`lojas/${STORE_A}/shipping_preorders/${shippingExportDocId("melhor_envio", ORDER)}`, {
+      status: SHIPPING_EXPORT_STATUS.FAILED,
+      attempts: 7,
+      providerShipmentId: null,
+      lastErrorCode: SHIPPING_EXPORT_ERROR.PROVIDER_VALIDATION_FAILED,
+      lastErrorDetails: { source: "provider", httpStatus: 422, fieldPaths: ["to.address"], errorCount: 1, errorClass: "field_validation" },
+    });
+    const outsider = makeFetch();
+    await assert.rejects(
+      handlers(db, { allowed: false, data: { lojaId: STORE_A, orderId: ORDER }, fetchImpl: outsider }).retryShippingExport(),
+      (e) => e.code === "permission-denied",
+    );
+    assert.equal(outsider.calls.length, 0);
+    const fetchImpl = makeFetch();
+    const res = await retryCallable(db, fetchImpl);
+    assert.equal(res.status, SHIPPING_EXPORT_STATUS.EXPORTED);
+    assert.equal(fetchImpl.posts().length, 1);
+    assert.equal(exportDoc(db).attempts, 8);
   });
 });
 
@@ -1920,12 +1945,131 @@ describe("fingerprint do payload e bloqueio de retry idêntico", () => {
     assert.equal(exportDoc(db).attempts, 2);
   });
 
+  it("fingerprint ignora dados fora da requisição ao provedor (notas, status de UI, carimbos, e-mail)", () => {
+    const base = shippingOrderFor(order());
+    const fp = shippingPayloadFingerprint("melhor_envio", base);
+    const noisy = order("melhor_envio", {
+      observacoes: "ligar antes de entregar",
+      notaInterna: "cliente antiga",
+      updatedAt: "2026-11-01T10:00:00Z",
+      ui: { expandido: true, abaAtiva: "envio" },
+      statusPublico: "em_separacao",
+      pagamento: "cartao",
+    });
+    noisy.cliente = { ...noisy.cliente, email: "outra@example.com" };
+    assert.equal(shippingPayloadFingerprint("melhor_envio", shippingOrderFor(noisy)), fp);
+  });
+
+  it("422 em to.address + só metadados alterados no pedido → fingerprint igual, retry continua bloqueado", async () => {
+    const db = await seed422();
+    const fp = exportDoc(db).lastPayloadFingerprint;
+    const cur = orderDoc(db);
+    db.docs.set(ORDER_PATH, {
+      ...cur,
+      observacoes: "ligar antes de entregar",
+      notaInterna: "cliente antiga",
+      updatedAt: "2026-11-01T10:00:00Z",
+      ui: { expandido: true },
+      cliente: { ...cur.cliente, email: "outra@example.com" },
+    });
+    const fetchImpl = makeFetch();
+    await assert.rejects(retryCallable(db, fetchImpl), (e) => e.details?.code === "SHIPPING_RETRY_DATA_UNCHANGED");
+    assert.equal(fetchImpl.calls.length, 0);
+    assert.equal(exportDoc(db).lastPayloadFingerprint, fp);
+  });
+
+  it("422 em campo específico fora do endereço + payload igual → bloqueado sem pedir correção de endereço", async () => {
+    const db = await seed422(order(), { status: 422, body: { errors: { "products.0.name": ["inválido"] } } });
+    assert.equal(exportDoc(db).addressCorrectionRequired, false);
+    const fetchImpl = makeFetch();
+    await assert.rejects(retryCallable(db, fetchImpl), (e) => e.details?.code === "SHIPPING_RETRY_DATA_UNCHANGED"
+      && e.details?.addressCorrectionRequired === false
+      && e.message === SHIPPING_RETRY_FIELDS_UNCHANGED_MESSAGE);
+    assert.equal(fetchImpl.calls.length, 0);
+  });
+
+  it("só caminhos do payload contam como campo específico", () => {
+    assert.equal(hasSpecificProviderFieldPaths(["to.address"]), true);
+    assert.equal(hasSpecificProviderFieldPaths(["products.0.name"]), true);
+    assert.equal(hasSpecificProviderFieldPaths(["from.company_document"]), true);
+    assert.equal(hasSpecificProviderFieldPaths([]), false);
+    assert.equal(hasSpecificProviderFieldPaths(undefined), false);
+    assert.equal(hasSpecificProviderFieldPaths(["message"]), false);
+    assert.equal(hasSpecificProviderFieldPaths(["error", "detail"]), false);
+  });
+
   it("falha 422 só por campo do destino ligado a endereço pede correção de endereço", () => {
     assert.equal(requiresAddressCorrection("PROVIDER_VALIDATION_FAILED", ["to.address"]), true);
     assert.equal(requiresAddressCorrection("PROVIDER_VALIDATION_FAILED", ["to.document"]), false);
     assert.equal(requiresAddressCorrection("PROVIDER_VALIDATION_FAILED", []), false);
     assert.equal(requiresAddressCorrection("RECIPIENT_ADDRESS_INVALID", undefined), true);
     assert.equal(requiresAddressCorrection("PROVIDER_AUTH_FAILED", ["to.address"]), false);
+  });
+});
+
+describe("422 genérico: sem exigir mudança de dado, só retry explícito do lojista", () => {
+  const GENERIC_BODIES = [{ message: "Erro ao processar" }, { error: { message: "Erro" } }, "<html>erro</html>"];
+
+  it("payload igual não é bloqueado pela regra de dado inalterado; retry explícito faz um POST", async () => {
+    for (const body of GENERIC_BODIES) {
+      const db = await seed422(order(), { status: 422, body });
+      assert.equal(hasSpecificProviderFieldPaths(exportDoc(db).lastErrorDetails.fieldPaths), false);
+      assert.equal(exportDoc(db).addressCorrectionRequired, false);
+      const fp = exportDoc(db).lastPayloadFingerprint;
+      assert.match(fp, /^[0-9a-f]{64}$/);
+      const fetchImpl = makeFetch();
+      const res = await retryCallable(db, fetchImpl);
+      assert.equal(res.status, SHIPPING_EXPORT_STATUS.EXPORTED);
+      assert.equal(fetchImpl.posts().length, 1);
+      assert.equal(fetchImpl.posts()[0].body.to.address, "Av Rio Branco", "mesmo payload, sem mudança forçada");
+    }
+  });
+
+  it("nunca há retry automático: novo gatilho de pagamento não chama o provedor", async () => {
+    const db = await seed422(order(), { status: 422, body: { message: "Erro" } });
+    const s = db.docs.get(`lojas/${STORE_A}/config/fretes_secrets`);
+    db.docs.set(`lojas/${STORE_A}/config/fretes_secrets`, { ...s, automation: { shippingAutoExportMelhorEnvio: true } });
+    const auto = makeFetch();
+    const res = await runPaid({ db, fetchImpl: auto });
+    assert.equal(res.reason, "already_attempted");
+    assert.equal(auto.calls.length, 0);
+    assert.equal(exportDoc(db).attempts, 1);
+  });
+
+  it("retry genérico passa pelo rate limit; limite estourado → nenhum POST", async () => {
+    const db = await seed422(order(), { status: 422, body: { message: "Erro" } });
+    const seen = [];
+    const fetchImpl = makeFetch({ post: { status: 422, body: { message: "Erro" } } });
+    let calls = 0;
+    const limited = () => createShippingExportHandlers({
+      db,
+      collectionLojas: "lojas",
+      canManageStoreConfigServerSide: async () => true,
+      checkRateLimit: async (name, id) => {
+        seen.push(name);
+        calls += 1;
+        if (calls > 2) throw Object.assign(new Error("limit"), { code: "resource-exhausted" });
+      },
+      getCallableIdentifier: () => "uid-1",
+      fetchWithTimeout: fetchImpl,
+      request: { auth: { uid: "uid-1", token: {} }, data: { lojaId: STORE_A, orderId: ORDER } },
+      cutoverMs: CUTOVER_MS,
+    }).retryShippingExport();
+    assert.equal((await limited()).status, SHIPPING_EXPORT_STATUS.FAILED);
+    assert.equal((await limited()).status, SHIPPING_EXPORT_STATUS.FAILED);
+    for (let i = 0; i < 4; i++) await assert.rejects(limited(), (e) => e.code === "resource-exhausted");
+    assert.equal(fetchImpl.posts().length, 2);
+    assert.ok(seen.every((n) => n === "retryShippingExport"));
+    assert.equal(exportDoc(db).attempts, 3);
+  });
+
+  it("duplo clique no retry genérico: só um POST (lease da reserva)", async () => {
+    const db = await seed422(order(), { status: 422, body: { message: "Erro" } });
+    const fetchImpl = makeFetch();
+    const results = await Promise.allSettled([retryCallable(db, fetchImpl), retryCallable(db, fetchImpl)]);
+    assert.equal(fetchImpl.posts().length, 1);
+    assert.ok(results.some((r) => r.status === "fulfilled" && r.value.status === SHIPPING_EXPORT_STATUS.EXPORTED));
+    assert.equal(exportDoc(db).attempts, 2);
   });
 });
 
