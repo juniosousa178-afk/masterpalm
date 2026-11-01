@@ -63,9 +63,22 @@ class ShippingExportService {
     'finalizado',
   };
 
+  /// Falha que só se resolve corrigindo o endereço de entrega do pedido.
+  static const String addressCorrectionPrompt =
+      'Corrija o endereço de entrega para tentar novamente.';
+
+  static const String recipientAddressInvalidMessage =
+      'Endereço de entrega incompleto. Corrija os dados do destinatário antes de tentar novamente.';
+
+  static const String retryDataUnchangedMessage =
+      'Os dados rejeitados pelo Melhor Envio ainda não foram alterados. Corrija o endereço antes de tentar novamente.';
+
   /// Provedores com reenvio pelo lojista. SuperFrete fica fora enquanto a
   /// exportação estiver em homologação (o servidor recusa o envio).
   static const Set<String> retryProviders = {'melhor_envio'};
+
+  /// Provedores integrados cujo pedido pode ter o endereço de entrega corrigido.
+  static const Set<String> addressEditProviders = {'melhor_envio', 'superfrete'};
 
   static bool canResendTo(Object? provider) =>
       retryProviders.contains(_norm(provider));
@@ -75,28 +88,55 @@ class ShippingExportService {
 
   /// "Tentar novamente": falha definitiva, nada criado no provedor, pedido confirmado
   /// e usuário que gerencia a loja. Não depende da flag de envio automático.
+  /// Com endereço pendente de correção o botão some: o mesmo dado seria recusado de novo.
   static bool showRetry({
     required bool canManage,
     required Object? orderStatus,
     required Object? provider,
     required Object? exportStatus,
     required Object? shipmentId,
+    bool addressCorrectionRequired = false,
   }) =>
       canManage &&
+      !addressCorrectionRequired &&
       _norm(exportStatus) == 'failed' &&
       _norm(shipmentId).isEmpty &&
       canResendTo(provider) &&
       confirmedOrderStatuses.contains(_norm(orderStatus));
+
+  /// "Corrigir endereço": envio que falhou ou nunca foi exportado, sem nada
+  /// criado no provedor. O servidor confere o ledger antes de gravar.
+  static bool canEditAddress({
+    required bool canManage,
+    required Object? orderStatus,
+    required Object? provider,
+    required Object? exportStatus,
+    required Object? shipmentId,
+  }) {
+    final status = _norm(exportStatus);
+    return canManage &&
+        addressEditProviders.contains(_norm(provider)) &&
+        (status.isEmpty || status == 'failed') &&
+        _norm(shipmentId).isEmpty &&
+        !const {'cancelado', 'cancelled', 'canceled'}
+            .contains(_norm(orderStatus));
+  }
 
   /// Falha ou resultado incerto: o lojista precisa agir.
   static bool needsAttention(String? status) =>
       status == 'failed' || status == 'unknown';
 
   /// Aviso curto no card da lista de pedidos.
-  static String? cardAttentionText(String? status, {String? provider}) {
+  static String? cardAttentionText(
+    String? status, {
+    String? provider,
+    bool addressCorrectionRequired = false,
+  }) {
     final label = providerLabel(provider);
     final destino = provider == 'superfrete' ? 'à $label' : 'ao $label';
     switch (status) {
+      case 'failed' when addressCorrectionRequired:
+        return 'Endereço de entrega incompleto. Toque em Ver para corrigir.';
       case 'failed':
         return canResendTo(provider)
             ? 'Frete não enviado $destino. Toque em Ver para tentar novamente.'
@@ -177,6 +217,10 @@ class ShippingExportService {
         return 'Para nota fiscal, informe a chave da NF no pedido e a inscrição estadual do remetente; ou use declaração de conteúdo.';
       case 'RECIPIENT_DATA_INCOMPLETE':
         return 'Os dados de entrega do cliente estão incompletos (CPF, número ou bairro).';
+      case 'RECIPIENT_ADDRESS_INVALID':
+        return recipientAddressInvalidMessage;
+      case 'SHIPPING_RETRY_DATA_UNCHANGED':
+        return retryDataUnchangedMessage;
       case 'SENDER_IDENTITY_AMBIGUOUS':
         return 'O remetente tem CPF e CNPJ cadastrados, mas o $label aceita só um (pessoa física ou jurídica). '
             'Nada foi enviado. Escolha o tipo do remetente em Fretes e Cupons e salve.';
@@ -275,7 +319,15 @@ class ShippingExportService {
         };
       }
       if (e.code == 'failed-precondition' || e.code == 'resource-exhausted') {
-        return {'ok': false, 'message': e.message ?? exportFailedMessage};
+        final details = e.details;
+        return {
+          'ok': false,
+          'message': e.message ?? exportFailedMessage,
+          if (details is Map && details['code'] is String)
+            'errorCode': details['code'],
+          if (details is Map && details['addressCorrectionRequired'] == true)
+            'addressCorrectionRequired': true,
+        };
       }
       if (_definiteCallableErrors.contains(e.code)) {
         return {'ok': false, 'message': exportFailedMessage};
@@ -286,6 +338,52 @@ class ShippingExportService {
     } catch (e) {
       debugPrint('[ShippingExport] retry falhou (type=${e.runtimeType})');
       return {'ok': false, 'uncertain': true, 'message': unconfirmedResultMessage};
+    }
+  }
+
+  static const String addressSaveFailedMessage =
+      'Não foi possível salvar o endereço. Tente novamente.';
+
+  /// Corrige o endereço de entrega do pré-pedido (callable; só admin/dono da loja).
+  /// `address`: street, number, complement, district, city, state, postalCode.
+  static Future<Map<String, dynamic>> updateDeliveryAddress({
+    required String lojaId,
+    required String orderId,
+    required Map<String, String> address,
+  }) async {
+    try {
+      final callable = _functions.httpsCallable('updatePrePedidoDeliveryAddress');
+      final res = await callable.call(<String, dynamic>{
+        'lojaId': lojaId,
+        'orderId': orderId,
+        'address': address,
+      }).timeout(const Duration(seconds: 30));
+      final raw = res.data;
+      return raw is Map
+          ? Map<String, dynamic>.from(raw)
+          : <String, dynamic>{'ok': false, 'message': addressSaveFailedMessage};
+    } on FirebaseFunctionsException catch (e) {
+      if (e.code == 'permission-denied') {
+        return {
+          'ok': false,
+          'message': 'Sua conta não possui permissão para alterar este pedido.',
+        };
+      }
+      final details = e.details;
+      if (e.code == 'invalid-argument' || e.code == 'failed-precondition') {
+        return {
+          'ok': false,
+          'message': e.message ?? addressSaveFailedMessage,
+          if (details is Map && details['fields'] is List)
+            'fields': List<String>.from(
+              (details['fields'] as List).map((f) => f.toString()),
+            ),
+        };
+      }
+      return {'ok': false, 'message': addressSaveFailedMessage};
+    } catch (e) {
+      debugPrint('[ShippingExport] updateDeliveryAddress falhou (type=${e.runtimeType})');
+      return {'ok': false, 'message': addressSaveFailedMessage};
     }
   }
 

@@ -21,6 +21,7 @@ import 'package:flutter/services.dart';
 import '../../../catalog/checkout_single_flight.dart';
 import '../../../core/catalogo_cupom_visitante_policy.dart';
 import '../../../core/combo_configuravel_resumo.dart';
+import '../../../core/delivery_address_quality.dart';
 import '../../../core/logger.dart';
 import '../../../core/safe_cast.dart';
 import '../../../utils/http_client_helper.dart';
@@ -268,6 +269,7 @@ class _CarrinhoSheetWebState extends State<CarrinhoSheetWeb> {
   // Validação visual: campos com erro ficam vermelhos
   String? _erroValidacao;
   final Set<String> _camposComErro = {};
+  final Map<String, String> _erroPorCampo = {};
 
   /// Debounce para persistir formulário (reduz perda ao fechar rapidamente)
   Timer? _formSaveDebounce;
@@ -1113,6 +1115,7 @@ class _CarrinhoSheetWebState extends State<CarrinhoSheetWeb> {
     if (_camposComErro.contains(campo)) {
       setState(() {
         _camposComErro.remove(campo);
+        _erroPorCampo.remove(campo);
         if (_camposComErro.isEmpty) _erroValidacao = null;
       });
     }
@@ -1120,6 +1123,7 @@ class _CarrinhoSheetWebState extends State<CarrinhoSheetWeb> {
 
   bool _validarCampos() {
     _camposComErro.clear();
+    _erroPorCampo.clear();
     _erroValidacao = null;
 
     final obrigatorios = <String>[];
@@ -1192,6 +1196,16 @@ class _CarrinhoSheetWebState extends State<CarrinhoSheetWeb> {
       if (_estado.text.trim().isEmpty) {
         _camposComErro.add('estado');
         obrigatorios.add('UF');
+      }
+      final enderecoIncompleto = DeliveryAddressQuality.issues(
+        rua: _rua.text,
+        bairro: _bairro.text,
+        cidade: _cidade.text,
+      );
+      for (final e in enderecoIncompleto.entries) {
+        _camposComErro.add(e.key);
+        _erroPorCampo[e.key] = e.value;
+        _erroValidacao ??= e.value;
       }
     }
 
@@ -2907,6 +2921,16 @@ class _CarrinhoSheetWebState extends State<CarrinhoSheetWeb> {
         contentPadding: EdgeInsets.symmetric(
           horizontal: compact ? 14 : 16,
           vertical: compact ? 13 : 14,
+        ),
+        errorText: hasError ? _erroPorCampo[campoKey] : null,
+        errorMaxLines: 2,
+        errorBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: const BorderSide(color: erroColor, width: 1),
+        ),
+        focusedErrorBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: const BorderSide(color: erroColor, width: 1.5),
         ),
       );
     }

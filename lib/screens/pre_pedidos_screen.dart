@@ -2337,6 +2337,11 @@ class _PrePedidosScreenState extends State<PrePedidosScreen>
         lojaId: widget.lojaId,
         prePedidoId: pedidoId,
       ),
+      onSaveAddress: (address) => ShippingExportService.updateDeliveryAddress(
+        lojaId: widget.lojaId,
+        orderId: pedidoId,
+        address: address,
+      ),
     );
   }
 
@@ -2349,9 +2354,12 @@ class _PrePedidosScreenState extends State<PrePedidosScreen>
   Widget _buildCardEnvioAviso(Map<String, dynamic> prePedido) {
     final shipping = prePedido['shipping'];
     final provider = shipping is Map ? shipping['provider']?.toString() : null;
+    final export = shipping is Map ? shipping['export'] : null;
     final texto = ShippingExportService.cardAttentionText(
       _shippingExportStatus(prePedido),
       provider: provider,
+      addressCorrectionRequired:
+          export is Map && export['addressCorrectionRequired'] == true,
     );
     if (texto == null) return const SizedBox.shrink();
     return Container(

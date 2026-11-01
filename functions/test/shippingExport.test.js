@@ -41,6 +41,13 @@ import {
   normalizeCnpj,
   isCnpjShape,
   MASTERPALM_ADDRESS_MIN_LENGTH,
+  MASTERPALM_ADDRESS_RULE,
+  meaningfulLength,
+  validateRecipientAddressQuality,
+  validateDeliveryAddressInput,
+  shippingPayloadFingerprint,
+  requiresAddressCorrection,
+  SHIPPING_AUDIT_COL,
 } from "../src/shippingExport.js";
 import { createMelhorEnvioHandlers } from "../src/melhorEnvioIntegration.js";
 import { SHIPPING_QUOTE_ERROR, SHIPPING_QUOTE_RETENTION_MS } from "../src/shippingQuoteReceipt.js";
@@ -749,7 +756,7 @@ describe("resultado incerto, retry e idempotência", () => {
 
   it("falha definitiva: gatilho automático não repete; retry do lojista sim", async () => {
     const db = newDb({ ...storeDocs(), ...marker() });
-    await runPaid({ db, fetchImpl: makeFetch({ post: { status: 422, body: {} } }) });
+    await runPaid({ db, fetchImpl: makeFetch({ post: { status: 429, body: {} } }) });
     const auto = makeFetch();
     await runPaid({ db, fetchImpl: auto });
     assert.equal(auto.calls.length, 0);
@@ -767,7 +774,7 @@ describe("resultado incerto, retry e idempotência", () => {
   };
   async function seedFailedThenFlagOff() {
     const db = newDb({ ...storeDocs(), ...marker() });
-    await runPaid({ db, fetchImpl: makeFetch({ post: { status: 422, body: {} } }) });
+    await runPaid({ db, fetchImpl: makeFetch({ post: { status: 429, body: {} } }) });
     assert.equal(exportDoc(db).status, SHIPPING_EXPORT_STATUS.FAILED);
     turnFlagOff(db);
     return db;
@@ -1122,6 +1129,11 @@ describe("Melhor Envio — resposta 422 segura", () => {
     const db = newDb({ ...storeDocs(), ...marker() });
     await runPaid({ db, fetchImpl: makeFetch({ post: { status: 422, body: fieldErrors } }) });
     assert.ok(exportDoc(db).lastErrorDetails);
+    assert.equal(exportDoc(db).addressCorrectionRequired, true);
+    const cur = orderDoc(db);
+    db.docs.set(`lojas/${STORE_A}/pre_pedidos/${ORDER}`, {
+      ...cur, cliente: { ...cur.cliente, endereco: { ...cur.cliente.endereco, rua: "Avenida Rio Branco" } },
+    });
     await retryCallable(db, makeFetch());
     assert.equal(exportDoc(db).status, SHIPPING_EXPORT_STATUS.EXPORTED);
     assert.equal(exportDoc(db).lastErrorDetails, null);
@@ -1210,7 +1222,7 @@ describe("Melhor Envio — checagem do carrinho antes do POST", () => {
     assert.equal(cepMatchesUf("74000000", "GO"), true);
   });
 
-  it("rua com 1 caractere NÃO é bloqueada nesta release (mínimo não documentado); só sinalizada", () => {
+  it("contrato do provedor não inclui o mínimo de rua; a regra interna do MasterPalm é separada", () => {
     assert.deepEqual(MASTERPALM_ADDRESS_MIN_LENGTH, { address: 3, district: 2, city: 2 });
     const b = meBody();
     b.to.address = "R";
@@ -1219,26 +1231,13 @@ describe("Melhor Envio — checagem do carrinho antes do POST", () => {
     assert.deepEqual(assessMasterPalmAddressQuality(meBody()), { suspicious: [] });
   });
 
-  it("rua com 1 caractere segue para o provedor (um POST)", async () => {
-    const shortStreet = order();
-    shortStreet.cliente.endereco.rua = "R";
+  it("422 do provedor: gatilho automático não repete; retry idêntico bloqueado; após correção, um POST", async () => {
     const db = newDb({ ...storeDocs(), ...marker() });
-    const fetchImpl = makeFetch();
-    const res = await runPaid({ db, fetchImpl, o: shortStreet });
-    assert.equal(res.status, SHIPPING_EXPORT_STATUS.EXPORTED);
-    assert.equal(fetchImpl.posts().length, 1);
-    assert.equal(fetchImpl.posts()[0].body.to.address, "R");
-  });
-
-  it("422 do provedor: gatilho automático não repete; só o retry do admin da loja tenta de novo", async () => {
-    const shortStreet = order();
-    shortStreet.cliente.endereco.rua = "R";
-    const db = newDb({ ...storeDocs(), ...marker() });
-    await runPaid({ db, fetchImpl: makeFetch({ post: { status: 422, body: { errors: { "to.address": ["x"] } } } }), o: shortStreet });
+    await runPaid({ db, fetchImpl: makeFetch({ post: { status: 422, body: { errors: { "to.address": ["x"] } } } }) });
     assert.equal(exportDoc(db).status, SHIPPING_EXPORT_STATUS.FAILED);
     assert.deepEqual(exportDoc(db).lastErrorDetails.fieldPaths, ["to.address"]);
     const auto = makeFetch();
-    await runPaid({ db, fetchImpl: auto, o: shortStreet });
+    await runPaid({ db, fetchImpl: auto });
     assert.equal(auto.calls.length, 0, "gatilho automático não repete");
     const outsider = makeFetch();
     await assert.rejects(
@@ -1246,6 +1245,13 @@ describe("Melhor Envio — checagem do carrinho antes do POST", () => {
       (e) => e.code === "permission-denied",
     );
     assert.equal(outsider.calls.length, 0);
+    const same = makeFetch();
+    await assert.rejects(retryCallable(db, same), (e) => e.details?.code === "SHIPPING_RETRY_DATA_UNCHANGED");
+    assert.equal(same.calls.length, 0);
+    const cur = orderDoc(db);
+    db.docs.set(`lojas/${STORE_A}/pre_pedidos/${ORDER}`, {
+      ...cur, cliente: { ...cur.cliente, endereco: { ...cur.cliente.endereco, rua: "Avenida Rio Branco" } },
+    });
     const admin = makeFetch();
     assert.equal((await retryCallable(db, admin)).status, SHIPPING_EXPORT_STATUS.EXPORTED);
     assert.equal(admin.posts().length, 1);
@@ -1667,6 +1673,367 @@ describe("CNPJ numérico e alfanumérico (Receita Federal)", () => {
     const out = lines.join("\n");
     for (const forbidden of [CPF_OK, CNPJ_ALFA, TOKEN_A]) assert.ok(!out.includes(forbidden), `log contém ${forbidden}`);
     assert.ok(!JSON.stringify(exportDoc(db)).includes(CNPJ_ALFA));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Endereço de entrega: regra interna bloqueante, fingerprint e correção pelo lojista
+// ---------------------------------------------------------------------------
+
+const ORDER_PATH = `lojas/${STORE_A}/pre_pedidos/${ORDER}`;
+const withStreet = (o, rua) => ({ ...o, cliente: { ...o.cliente, endereco: { ...o.cliente.endereco, rua } } });
+const ME_422_ADDRESS = { status: 422, body: { errors: { "to.address": ["O endereço Av Rio Branco é inválido"] } } };
+
+function shippingOrderFor(o, sender = SENDER) {
+  const quote = {
+    provider: "melhor_envio", shippingQuoteId: QUOTE_ID, serviceId: "4", serviceName: "SEDEX",
+    carrierName: "Correios", quotedPrice: 15, chargedPrice: 15, deadlineDays: 3,
+    insuranceValue: 150, providerPackage: ME_PACKAGE,
+  };
+  const built = buildShippingOrder({ order: o, storeId: STORE_A, orderId: ORDER, provider: "melhor_envio", sender, quote });
+  assert.equal(built.ok, true);
+  return built.shippingOrder;
+}
+
+async function seed422(o = order()) {
+  const db = newDb({ ...storeDocs({ flag: false }), ...marker() });
+  db.docs.set(`lojas/${STORE_A}/config/fretes_secrets`, {
+    ...db.docs.get(`lojas/${STORE_A}/config/fretes_secrets`),
+    automation: { shippingAutoExportMelhorEnvio: true },
+  });
+  await runPaid({ db, o, fetchImpl: makeFetch({ post: ME_422_ADDRESS }) });
+  const s = db.docs.get(`lojas/${STORE_A}/config/fretes_secrets`);
+  db.docs.set(`lojas/${STORE_A}/config/fretes_secrets`, { ...s, automation: { shippingAutoExportMelhorEnvio: false } });
+  assert.equal(exportDoc(db).status, SHIPPING_EXPORT_STATUS.FAILED);
+  assert.equal(exportDoc(db).lastErrorCode, SHIPPING_EXPORT_ERROR.PROVIDER_VALIDATION_FAILED);
+  return db;
+}
+
+const editCallable = (db, address, { allowed = true, lojaId = STORE_A, canManage = null, uid = "uid-1" } = {}) =>
+  createShippingExportHandlers({
+    db,
+    collectionLojas: "lojas",
+    canManageStoreConfigServerSide: canManage ?? (async () => allowed),
+    checkRateLimit: async () => {},
+    getCallableIdentifier: () => uid,
+    fetchWithTimeout: makeFetch(),
+    request: { auth: { uid, token: {} }, data: { lojaId, orderId: ORDER, address } },
+    cutoverMs: CUTOVER_MS,
+  }).updatePrePedidoDeliveryAddress();
+
+const VALID_EDIT = {
+  street: "Avenida Rio Branco",
+  number: "100",
+  complement: "ap 3",
+  district: "Centro",
+  city: "Rio de Janeiro",
+  state: "RJ",
+  postalCode: "20040-020",
+};
+
+const auditDocs = (db) => [...db.docs.entries()]
+  .filter(([k]) => k.startsWith(`lojas/${STORE_A}/${SHIPPING_AUDIT_COL}/`))
+  .map(([, v]) => v);
+
+describe("regra interna de endereço (MasterPalm) — bloqueante", () => {
+  it("conta só letras e dígitos, depois do trim", () => {
+    assert.equal(meaningfulLength("  R  "), 1);
+    assert.equal(meaningfulLength("R."), 1);
+    assert.equal(meaningfulLength("R. A"), 2);
+    assert.equal(meaningfulLength("Rua"), 3);
+    assert.equal(meaningfulLength("São"), 3);
+    assert.equal(meaningfulLength(" - . "), 0);
+  });
+
+  it("classificada como regra interna, não como exigência do provedor", () => {
+    assert.equal(MASTERPALM_ADDRESS_RULE, "masterpalm_internal_quality");
+    const r = validateRecipientAddressQuality({ address: "R", district: "C", city: "X" });
+    assert.equal(r.code, SHIPPING_EXPORT_ERROR.RECIPIENT_ADDRESS_INVALID);
+    assert.equal(r.rule, MASTERPALM_ADDRESS_RULE);
+    assert.deepEqual(r.fieldPaths, ["to.address", "to.city", "to.district"]);
+    assert.deepEqual(validateRecipientAddressQuality({ address: "Rua", district: "Vl", city: "Rio" }), { ok: true });
+    assert.deepEqual(validateRecipientAddressQuality({ address: "R.", district: "Centro", city: "Rio" }).fieldPaths, ["to.address"]);
+  });
+
+  it("gatilho automático, rua com 1 caractere → RECIPIENT_ADDRESS_INVALID, nenhum POST", async () => {
+    const db = newDb({ ...storeDocs(), ...marker() });
+    const fetchImpl = makeFetch();
+    const res = await runPaid({ db, fetchImpl, o: withStreet(order(), "R") });
+    assert.equal(res.status, SHIPPING_EXPORT_STATUS.FAILED);
+    assert.equal(res.lastErrorCode, SHIPPING_EXPORT_ERROR.RECIPIENT_ADDRESS_INVALID);
+    assert.equal(fetchImpl.calls.length, 0);
+    const exp = exportDoc(db);
+    assert.equal(exp.status, SHIPPING_EXPORT_STATUS.FAILED);
+    assert.equal(exp.addressCorrectionRequired, true);
+    assert.deepEqual(exp.lastErrorDetails, {
+      source: "preflight", rule: MASTERPALM_ADDRESS_RULE, fieldPaths: ["to.address"],
+      errorCount: 1, errorClass: MASTERPALM_ADDRESS_RULE,
+    });
+    assert.equal(orderDoc(db).shipping.export.addressCorrectionRequired, true);
+    assert.equal(orderDoc(db).shipping.export.lastErrorCode, SHIPPING_EXPORT_ERROR.RECIPIENT_ADDRESS_INVALID);
+  });
+
+  it("rua com 2 caracteres e bairro/cidade curtos também bloqueiam, sem POST", async () => {
+    for (const [field, value, path] of [["rua", "Ru", "to.address"], ["bairro", "C", "to.district"], ["cidade", "R", "to.city"]]) {
+      const db = newDb({ ...storeDocs(), ...marker() });
+      const o = order();
+      const fetchImpl = makeFetch();
+      await runPaid({ db, fetchImpl, o: { ...o, cliente: { ...o.cliente, endereco: { ...o.cliente.endereco, [field]: value } } } });
+      assert.equal(fetchImpl.calls.length, 0, field);
+      assert.deepEqual(exportDoc(db).lastErrorDetails.fieldPaths, [path], field);
+    }
+  });
+
+  it("caso Nathy: falha 422 antiga (sem fingerprint), rua com 1 caractere → retry vira RECIPIENT_ADDRESS_INVALID, sem POST", async () => {
+    const db = newDb({ ...storeDocs({ flag: false }), ...marker() });
+    db.docs.set(ORDER_PATH, { ...paidAfter(withStreet(order(), "R")), status: "confirmado" });
+    db.docs.set(`lojas/${STORE_A}/shipping_preorders/${shippingExportDocId("melhor_envio", ORDER)}`, {
+      status: SHIPPING_EXPORT_STATUS.FAILED,
+      attempts: 7,
+      providerShipmentId: null,
+      lastErrorCode: SHIPPING_EXPORT_ERROR.PROVIDER_VALIDATION_FAILED,
+      lastErrorDetails: { source: "provider", httpStatus: 422, fieldPaths: ["to.address"], errorCount: 1, errorClass: "field_validation" },
+    });
+    const fetchImpl = makeFetch();
+    const res = await retryCallable(db, fetchImpl);
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, SHIPPING_EXPORT_ERROR.RECIPIENT_ADDRESS_INVALID);
+    assert.equal(res.addressCorrectionRequired, true);
+    assert.equal(fetchImpl.calls.length, 0);
+    assert.equal(exportDoc(db).status, SHIPPING_EXPORT_STATUS.FAILED);
+    assert.equal(exportDoc(db).providerShipmentId, null);
+    const again = makeFetch();
+    for (let i = 0; i < 3; i++) await retryCallable(db, again);
+    assert.equal(again.calls.length, 0, "toques repetidos com endereço inválido nunca chegam ao provedor");
+  });
+});
+
+describe("fingerprint do payload e bloqueio de retry idêntico", () => {
+  it("determinístico; muda com endereço, remetente e modo fiscal", () => {
+    const base = shippingOrderFor(order());
+    const fp = shippingPayloadFingerprint("melhor_envio", base);
+    assert.match(fp, /^[0-9a-f]{64}$/);
+    assert.equal(shippingPayloadFingerprint("melhor_envio", shippingOrderFor(order())), fp);
+    assert.notEqual(shippingPayloadFingerprint("melhor_envio", shippingOrderFor(withStreet(order(), "Avenida Rio Branco"))), fp);
+    const o2 = order();
+    assert.notEqual(shippingPayloadFingerprint("melhor_envio", shippingOrderFor({
+      ...o2, cliente: { ...o2.cliente, endereco: { ...o2.cliente.endereco, numero: "101" } },
+    })), fp);
+    assert.notEqual(shippingPayloadFingerprint("melhor_envio", shippingOrderFor(order(), { ...SENDER, number: "51" })), fp);
+    assert.notEqual(shippingPayloadFingerprint("melhor_envio", shippingOrderFor(order(), {
+      ...SENDER, companyDocument: "", document: "52998224725", personType: "pf",
+    })), fp);
+    const nf = shippingOrderFor({ ...order(), notaFiscal: { chave: "1".repeat(44) } }, {
+      ...SENDER, shippingDocument: "nota_fiscal", stateRegister: "123456789",
+    });
+    assert.notEqual(shippingPayloadFingerprint("melhor_envio", nf), fp);
+    assert.notEqual(shippingPayloadFingerprint("melhor_envio", { ...base, serviceId: "3" }), fp);
+    assert.notEqual(shippingPayloadFingerprint("melhor_envio", { ...base, package: { ...base.package, weight: 1 } }), fp);
+    assert.notEqual(shippingPayloadFingerprint("melhor_envio", { ...base, items: [{ ...base.items[0], quantity: 9 }] }), fp);
+    assert.equal(shippingPayloadFingerprint("melhor_envio", null), null);
+  });
+
+  it("não expõe PII: só o hash fica no ledger; nada no espelho do pedido nem nos logs", async () => {
+    const lines = [];
+    const orig = console.log;
+    console.log = (...a) => lines.push(a.join(" "));
+    let db;
+    try { db = await seed422(); } finally { console.log = orig; }
+    const fp = exportDoc(db).lastPayloadFingerprint;
+    assert.match(fp, /^[0-9a-f]{64}$/);
+    for (const forbidden of [...PII, "Av Rio Branco", "Rio de Janeiro"]) assert.ok(!fp.includes(forbidden));
+    assert.equal("lastPayloadFingerprint" in orderDoc(db).shipping.export, false);
+    const out = lines.join("\n");
+    assert.ok(!out.includes(fp), "fingerprint não vai para log");
+    for (const forbidden of [...PII, TOKEN_A]) assert.ok(!out.includes(forbidden), `log contém ${forbidden}`);
+  });
+
+  it("422 + fingerprint igual → SHIPPING_RETRY_DATA_UNCHANGED, nenhum POST, ledger intacto", async () => {
+    const db = await seed422();
+    const before = exportDoc(db);
+    const fetchImpl = makeFetch();
+    await assert.rejects(retryCallable(db, fetchImpl), (e) => e.code === "failed-precondition"
+      && e.details?.code === "SHIPPING_RETRY_DATA_UNCHANGED"
+      && e.details?.addressCorrectionRequired === true
+      && e.message === "Os dados rejeitados pelo Melhor Envio ainda não foram alterados. Corrija o endereço antes de tentar novamente.");
+    assert.equal(fetchImpl.calls.length, 0);
+    assert.equal(exportDoc(db), before, "ledger não foi regravado");
+  });
+
+  it("toques sequenciais com payload idêntico após a falha → nenhum novo POST", async () => {
+    const db = await seed422();
+    const fetchImpl = makeFetch();
+    for (let i = 0; i < 6; i++) {
+      await assert.rejects(retryCallable(db, fetchImpl), (e) => e.details?.code === "SHIPPING_RETRY_DATA_UNCHANGED");
+    }
+    assert.equal(fetchImpl.calls.length, 0);
+    assert.equal(exportDoc(db).attempts, 1);
+  });
+
+  it("422 + rua corrigida + mesmo CEP → elegível, exatamente um POST com a rua nova", async () => {
+    const db = await seed422();
+    await editCallable(db, VALID_EDIT);
+    assert.equal(orderDoc(db).shipping.export.addressCorrectionRequired, false);
+    const fetchImpl = makeFetch();
+    const res = await retryCallable(db, fetchImpl);
+    assert.equal(res.status, SHIPPING_EXPORT_STATUS.EXPORTED);
+    assert.equal(fetchImpl.posts().length, 1);
+    assert.equal(fetchImpl.posts()[0].body.to.address, "Avenida Rio Branco");
+    assert.equal(exportDoc(db).attempts, 2);
+    assert.equal(exportDoc(db).addressCorrectionRequired, false);
+  });
+
+  it("corrigido mas recusado de novo → novo fingerprint guardado e o próximo retry idêntico é bloqueado", async () => {
+    const db = await seed422();
+    const first = exportDoc(db).lastPayloadFingerprint;
+    await editCallable(db, VALID_EDIT);
+    const rejected = makeFetch({ post: ME_422_ADDRESS });
+    assert.equal((await retryCallable(db, rejected)).status, SHIPPING_EXPORT_STATUS.FAILED);
+    assert.equal(rejected.posts().length, 1);
+    assert.notEqual(exportDoc(db).lastPayloadFingerprint, first);
+    const again = makeFetch();
+    await assert.rejects(retryCallable(db, again), (e) => e.details?.code === "SHIPPING_RETRY_DATA_UNCHANGED");
+    assert.equal(again.calls.length, 0);
+  });
+
+  it("422 + CEP alterado → SHIPPING_QUOTE_DESTINATION_MISMATCH, nenhum POST, recibo intocado", async () => {
+    const db = await seed422();
+    const receiptPath = `lojas/${STORE_A}/shipping_quotes/${RECEIPT}`;
+    const receiptBefore = structuredClone(db.docs.get(receiptPath));
+    const edit = await editCallable(db, { ...VALID_EDIT, postalCode: "22041-001" });
+    assert.equal(edit.quoteValid, false);
+    assert.equal(edit.quoteErrorCode, SHIPPING_QUOTE_ERROR.DESTINATION_MISMATCH);
+    const fetchImpl = makeFetch();
+    const res = await retryCallable(db, fetchImpl);
+    assert.equal(res.errorCode, SHIPPING_QUOTE_ERROR.DESTINATION_MISMATCH);
+    assert.equal(fetchImpl.calls.length, 0);
+    assert.deepEqual(db.docs.get(receiptPath), receiptBefore);
+  });
+
+  it("duplo clique após correção: só um POST (lease da reserva)", async () => {
+    const db = await seed422();
+    await editCallable(db, VALID_EDIT);
+    const fetchImpl = makeFetch();
+    const results = await Promise.allSettled([retryCallable(db, fetchImpl), retryCallable(db, fetchImpl)]);
+    assert.equal(fetchImpl.posts().length, 1);
+    assert.ok(results.some((r) => r.status === "fulfilled" && r.value.status === SHIPPING_EXPORT_STATUS.EXPORTED));
+    assert.equal(exportDoc(db).attempts, 2);
+  });
+
+  it("falha 422 só por campo do destino ligado a endereço pede correção de endereço", () => {
+    assert.equal(requiresAddressCorrection("PROVIDER_VALIDATION_FAILED", ["to.address"]), true);
+    assert.equal(requiresAddressCorrection("PROVIDER_VALIDATION_FAILED", ["to.document"]), false);
+    assert.equal(requiresAddressCorrection("PROVIDER_VALIDATION_FAILED", []), false);
+    assert.equal(requiresAddressCorrection("RECIPIENT_ADDRESS_INVALID", undefined), true);
+    assert.equal(requiresAddressCorrection("PROVIDER_AUTH_FAILED", ["to.address"]), false);
+  });
+});
+
+describe("corrigir endereço do pré-pedido (callable)", () => {
+  it("valida entrada com a mesma regra interna e mensagens por campo", () => {
+    assert.deepEqual(validateDeliveryAddressInput({ ...VALID_EDIT }).address, {
+      ...VALID_EDIT, postalCode: "20040020",
+    });
+    const bad = validateDeliveryAddressInput({ ...VALID_EDIT, street: " R ", district: "C" });
+    assert.equal(bad.code, SHIPPING_EXPORT_ERROR.RECIPIENT_ADDRESS_INVALID);
+    assert.deepEqual(bad.fields, ["street", "district"]);
+    assert.equal(bad.message, "Informe o nome completo da rua.");
+    assert.deepEqual(validateDeliveryAddressInput({ ...VALID_EDIT, street: "Ru" }).fields, ["street"]);
+    assert.deepEqual(validateDeliveryAddressInput({ ...VALID_EDIT, state: "XX" }).fields, ["state"]);
+    assert.deepEqual(validateDeliveryAddressInput({ ...VALID_EDIT, postalCode: "123" }).fields, ["postalCode"]);
+    assert.deepEqual(validateDeliveryAddressInput({ ...VALID_EDIT, state: "SP" }).fields, ["postalCode", "state"]);
+    assert.deepEqual(validateDeliveryAddressInput(null).ok, false);
+  });
+
+  it("admin da mesma loja edita; auditoria só com hashes e nomes de campos", async () => {
+    const db = await seed422();
+    const lines = [];
+    const orig = console.log;
+    console.log = (...a) => lines.push(a.join(" "));
+    let res;
+    try {
+      res = await editCallable(db, { ...VALID_EDIT, number: "200" });
+    } finally {
+      console.log = orig;
+    }
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.changedFields, ["street", "number"]);
+    assert.equal(res.quoteValid, true);
+    const end = orderDoc(db).cliente.endereco;
+    assert.equal(end.rua, "Avenida Rio Branco");
+    assert.equal(end.numero, "200");
+    assert.equal(end.cep, "20040-020");
+    assert.equal(orderDoc(db).cliente.nome, "Maria Cliente", "outros dados do cliente preservados");
+    const audits = auditDocs(db);
+    assert.equal(audits.length, 1);
+    assert.deepEqual(Object.keys(audits[0]).sort(), ["actorHash", "at", "changedFields", "event", "orderHash", "storeHash"]);
+    assert.deepEqual(audits[0].changedFields, ["street", "number"]);
+    for (const k of ["orderHash", "storeHash", "actorHash"]) assert.match(audits[0][k], /^[0-9a-f]{12}$/);
+    assert.equal(audits[0].event, "delivery_address_edited");
+    const values = ["Avenida Rio Branco", "Av Rio Branco", "Centro", "Rio de Janeiro", "ap 3", ...PII, "uid-1", ORDER, STORE_A];
+    for (const v of values) assert.ok(!JSON.stringify(audits[0]).includes(v), `auditoria contém ${v}`);
+    const out = lines.join("\n");
+    assert.match(out, /"changedFields":\["street","number"\]/);
+    for (const v of values) assert.ok(!out.includes(v), `log contém ${v}`);
+  });
+
+  it("sem alteração real: nada é gravado", async () => {
+    const db = await seed422();
+    const writes = db.writes.length;
+    const res = await editCallable(db, {
+      street: "Av Rio Branco", number: "100", complement: "ap 3", district: "Centro",
+      city: "Rio de Janeiro", state: "RJ", postalCode: "20040020",
+    });
+    assert.deepEqual(res.changedFields, []);
+    assert.equal(db.writes.length, writes);
+    assert.equal(auditDocs(db).length, 0);
+  });
+
+  it("pedido nunca exportado pode ser editado", async () => {
+    const db = newDb({ ...storeDocs({ flag: false }) });
+    db.docs.set(ORDER_PATH, withStreet(order(), "R"));
+    const res = await editCallable(db, VALID_EDIT);
+    assert.deepEqual(res.changedFields, ["street"]);
+    assert.equal(exportDoc(db), undefined, "não cria ledger");
+  });
+
+  it("vendedor / usuário sem permissão não edita", async () => {
+    const db = await seed422();
+    const before = orderDoc(db);
+    await assert.rejects(editCallable(db, VALID_EDIT, { allowed: false }), (e) => e.code === "permission-denied");
+    assert.equal(orderDoc(db), before);
+    assert.equal(auditDocs(db).length, 0);
+  });
+
+  it("cross-tenant: admin da loja B não edita pedido da loja A", async () => {
+    const db = await seed422();
+    const before = orderDoc(db);
+    const onlyB = async ({ lojaId }) => lojaId === STORE_B;
+    await assert.rejects(editCallable(db, VALID_EDIT, { canManage: onlyB }), (e) => e.code === "permission-denied");
+    await assert.rejects(editCallable(db, VALID_EDIT, { canManage: onlyB, lojaId: STORE_B }), (e) => e.code === "not-found");
+    assert.equal(orderDoc(db), before);
+    assert.equal(auditDocs(db).length, 0);
+  });
+
+  it("envio já exportado, em andamento ou incerto: edição recusada", async () => {
+    for (const status of [SHIPPING_EXPORT_STATUS.EXPORTED, SHIPPING_EXPORT_STATUS.UNKNOWN, SHIPPING_EXPORT_STATUS.EXPORTING]) {
+      const db = newDb({ ...storeDocs() });
+      db.docs.set(ORDER_PATH, paidAfter(order()));
+      db.docs.set(`lojas/${STORE_A}/shipping_preorders/${shippingExportDocId("melhor_envio", ORDER)}`, {
+        status, leaseUntil: Timestamp.fromMillis(Date.now() + 60_000),
+      });
+      await assert.rejects(editCallable(db, VALID_EDIT),
+        (e) => e.code === "failed-precondition" && e.details?.code === "SHIPPING_ADDRESS_EDIT_NOT_ALLOWED", status);
+    }
+  });
+
+  it("endereço inválido na edição é recusado com campos, sem gravar", async () => {
+    const db = await seed422();
+    const before = orderDoc(db);
+    await assert.rejects(editCallable(db, { ...VALID_EDIT, street: "R" }),
+      (e) => e.code === "invalid-argument" && e.details?.code === "RECIPIENT_ADDRESS_INVALID"
+        && JSON.stringify(e.details.fields) === JSON.stringify(["street"]));
+    assert.equal(orderDoc(db), before);
   });
 });
 

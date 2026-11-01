@@ -1394,6 +1394,11 @@ export const retryShippingExport = onCall(
   bindShippingExportHandler("retryShippingExport"),
 );
 
+export const updatePrePedidoDeliveryAddress = onCall(
+  { timeoutSeconds: 30, memory: "256MiB" },
+  bindShippingExportHandler("updatePrePedidoDeliveryAddress"),
+);
+
 export const shippingGetAutomationConfig = onCall(
   { timeoutSeconds: 15, memory: "256MiB" },
   bindShippingExportHandler("shippingGetAutomationConfig"),

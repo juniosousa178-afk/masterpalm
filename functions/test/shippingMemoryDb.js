@@ -36,14 +36,26 @@ export function makeDb(initial = {}, { createTimeMs = null } = {}) {
       docs.set(path, opts.merge ? deepMerge(docs.get(path), data) : { ...data });
     },
   });
-  const collectionRef = (path) => ({ doc: (id) => docRef(`${path}/${id}`) });
+  let autoId = 0;
+  const collectionRef = (path) => ({ doc: (id) => docRef(`${path}/${id ?? `auto-${++autoId}`}`) });
+  /** `update` do Firestore: chaves com ponto são caminhos de campo aninhados. */
+  const expandFieldPaths = (data) => {
+    const out = {};
+    for (const [key, value] of Object.entries(data)) {
+      const parts = key.split(".");
+      let node = out;
+      for (const p of parts.slice(0, -1)) node = node[p] = isPlain(node[p]) ? node[p] : {};
+      node[parts.at(-1)] = value;
+    }
+    return out;
+  };
   let chain = Promise.resolve();
   db.collection = (name) => collectionRef(name);
   db.runTransaction = (fn) => {
     const tx = {
       get: (ref) => ref.get(),
       set: (ref, data, opts) => ref.set(data, opts),
-      update: (ref, data) => ref.set(data, { merge: true }),
+      update: (ref, data) => ref.set(expandFieldPaths(data), { merge: true }),
     };
     const run = chain.then(() => fn(tx));
     chain = run.catch(() => {});

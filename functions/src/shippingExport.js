@@ -69,6 +69,9 @@ export const SHIPPING_EXPORT_ERROR = {
   SHIPPING_DOCUMENT_DATA_REQUIRED: "SHIPPING_DOCUMENT_DATA_REQUIRED",
   SENDER_DATA_REQUIRED: "SENDER_DATA_REQUIRED",
   RECIPIENT_DATA_INCOMPLETE: "RECIPIENT_DATA_INCOMPLETE",
+  RECIPIENT_ADDRESS_INVALID: "RECIPIENT_ADDRESS_INVALID",
+  SHIPPING_RETRY_DATA_UNCHANGED: "SHIPPING_RETRY_DATA_UNCHANGED",
+  SHIPPING_ADDRESS_EDIT_NOT_ALLOWED: "SHIPPING_ADDRESS_EDIT_NOT_ALLOWED",
   SENDER_IDENTITY_AMBIGUOUS: "SENDER_IDENTITY_AMBIGUOUS",
   SENDER_PERSON_TYPE_INVALID: "SENDER_PERSON_TYPE_INVALID",
   SENDER_CPF_REQUIRED: "SENDER_CPF_REQUIRED",
@@ -672,10 +675,71 @@ export function summarizeProviderValidationError(httpStatus, rawText) {
 const MELHOR_ENVIO_SINGLE_VOLUME_SERVICES = new Set([1, 2, 17]);
 const ME_PARTY_REQUIRED = ["name", "address", "number", "district", "city", "country_id", "postal_code", "state_abbr"];
 /**
- * Regra interna de qualidade do MasterPalm (não é exigência documentada do Melhor Envio).
- * Não bloqueia o envio: só sinaliza endereço suspeito.
+ * REGRA INTERNA DE QUALIDADE DO MASTERPALM — não é exigência documentada do Melhor Envio
+ * nem da SuperFrete. Bloqueia a exportação de endereço de destino claramente incompleto,
+ * contando só letras e dígitos (espaços e pontuação de formatação não contam).
  */
 export const MASTERPALM_ADDRESS_MIN_LENGTH = { address: 3, district: 2, city: 2 };
+export const MASTERPALM_ADDRESS_RULE = "masterpalm_internal_quality";
+export const RECIPIENT_ADDRESS_INVALID_MESSAGE =
+  "Endereço de entrega incompleto. Corrija os dados do destinatário antes de tentar novamente.";
+export const SHIPPING_RETRY_DATA_UNCHANGED_MESSAGE =
+  "Os dados rejeitados pelo Melhor Envio ainda não foram alterados. Corrija o endereço antes de tentar novamente.";
+
+export function meaningfulLength(value) {
+  return (String(value ?? "").match(/[\p{L}\p{N}]/gu) ?? []).length;
+}
+
+/** Destino (modelo canônico `recipient`) contra a regra interna; caminhos no formato `to.*`. */
+export function validateRecipientAddressQuality(recipient) {
+  const r = recipient && typeof recipient === "object" ? recipient : {};
+  const fieldPaths = Object.entries(MASTERPALM_ADDRESS_MIN_LENGTH)
+    .filter(([k, min]) => meaningfulLength(r[k]) < min)
+    .map(([k]) => `to.${k}`)
+    .sort();
+  if (fieldPaths.length === 0) return { ok: true };
+  return {
+    ok: false,
+    code: SHIPPING_EXPORT_ERROR.RECIPIENT_ADDRESS_INVALID,
+    rule: MASTERPALM_ADDRESS_RULE,
+    fieldPaths,
+  };
+}
+
+/** Campos do destino que o lojista corrige em "Corrigir endereço". */
+const RECIPIENT_ADDRESS_FIELD_PATHS = new Set([
+  "to.address", "to.number", "to.complement", "to.district", "to.city", "to.state_abbr", "to.postal_code",
+]);
+
+/** Falha que só se resolve corrigindo o endereço de entrega do pedido. */
+export function requiresAddressCorrection(errorCode, fieldPaths) {
+  if (errorCode === SHIPPING_EXPORT_ERROR.RECIPIENT_ADDRESS_INVALID) return true;
+  if (errorCode !== SHIPPING_EXPORT_ERROR.PROVIDER_VALIDATION_FAILED
+    && errorCode !== SHIPPING_EXPORT_ERROR.RECIPIENT_DATA_INCOMPLETE) return false;
+  return Array.isArray(fieldPaths) && fieldPaths.some((p) => RECIPIENT_ADDRESS_FIELD_PATHS.has(p));
+}
+
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/**
+ * SHA-256 da requisição exata que iria ao provedor (destino, remetente/identidade, produtos,
+ * volume, serviço, modo fiscal), em JSON canônico. Só o hash é guardado, nunca a entrada.
+ */
+export function shippingPayloadFingerprint(provider, shippingOrder) {
+  if (!shippingOrder) return null;
+  const body = provider === SHIPPING_PROVIDER.MELHOR_ENVIO
+    ? buildMelhorEnvioCartRequest(shippingOrder)
+    : buildSuperFreteCartRequest(shippingOrder);
+  return createHash("sha256")
+    .update(`masterpalm:shipping-payload:v1:${str(provider)}\n${canonicalJson(body)}`)
+    .digest("hex");
+}
 
 /** Faixas de CEP por UF (Correios); o Melhor Envio valida que a UF informada corresponde ao CEP. */
 const CEP_RANGES_BY_UF = {
@@ -724,8 +788,8 @@ function partyContractViolations(party, label) {
 }
 
 /**
- * Sinaliza (sem bloquear) endereço curto pela regra interna do MasterPalm.
- * Não há exigência documentada do Melhor Envio para esses tamanhos.
+ * Diagnóstico da regra interna do MasterPalm sobre um corpo já montado (destino e origem).
+ * O bloqueio da exportação usa `validateRecipientAddressQuality` (só destino).
  */
 export function assessMasterPalmAddressQuality(body) {
   const b = body && typeof body === "object" ? body : {};
@@ -733,7 +797,7 @@ export function assessMasterPalmAddressQuality(body) {
   for (const label of ["to", "from"]) {
     const p = b[label] && typeof b[label] === "object" ? b[label] : {};
     for (const [k, min] of Object.entries(MASTERPALM_ADDRESS_MIN_LENGTH)) {
-      if (str(p[k]) && str(p[k]).length < min) suspicious.push(`${label}.${k}`);
+      if (str(p[k]) && meaningfulLength(p[k]) < min) suspicious.push(`${label}.${k}`);
     }
   }
   return { suspicious: suspicious.sort() };
@@ -931,6 +995,7 @@ export function isUncertainExportRecord(record, nowMs) {
  */
 export async function reserveShippingExport({
   db, collectionLojas, storeId, orderId, provider, trigger, summary, nowMs, resolution = null, actorUid = null,
+  payloadFingerprint = null,
 }) {
   const ref = lojaRef(db, collectionLojas, storeId);
   const exportRef = ref.collection(SHIPPING_PREORDER_COL).doc(shippingExportDocId(provider, orderId));
@@ -963,6 +1028,15 @@ export async function reserveShippingExport({
     }
     if (existing && !isRetry) {
       return { action: "skip", reason: "already_attempted", record: existing, operationId };
+    }
+    // O provedor já recusou exatamente esta requisição: sem dado novo, não há novo POST.
+    if (
+      status === SHIPPING_EXPORT_STATUS.FAILED
+      && existing?.lastErrorCode === SHIPPING_EXPORT_ERROR.PROVIDER_VALIDATION_FAILED
+      && payloadFingerprint
+      && existing?.lastPayloadFingerprint === payloadFingerprint
+    ) {
+      return { action: "skip", reason: "retry_data_unchanged", record: existing, operationId };
     }
     const now = FieldValue.serverTimestamp();
     if (existing && isUncertainExportRecord(existing, nowMs)) {
@@ -1036,17 +1110,24 @@ export async function finalizeShippingExport({
   const orderRef = ref.collection("pre_pedidos").doc(orderId);
   const now = FieldValue.serverTimestamp();
   const exported = result.status === SHIPPING_EXPORT_STATUS.EXPORTED;
+  const lastErrorCode = exported ? null : result.errorCode ?? SHIPPING_EXPORT_ERROR.EXPORT_FAILED;
+  const lastErrorDetails = exported ? null : result.errorDetails ?? null;
   const exportState = {
     status: result.status,
     operationId,
     providerShipmentId: result.providerShipmentId ?? null,
-    lastErrorCode: exported ? null : result.errorCode ?? SHIPPING_EXPORT_ERROR.EXPORT_FAILED,
+    lastErrorCode,
+    addressCorrectionRequired: !exported && requiresAddressCorrection(lastErrorCode, lastErrorDetails?.fieldPaths),
     updatedAt: now,
     ...(exported ? { exportedAt: now, reconciledManually: false } : {}),
   };
-  const lastErrorDetails = exported ? null : result.errorDetails ?? null;
   await db.runTransaction(async (tx) => {
-    tx.set(exportRef, { ...exportState, lastErrorDetails, leaseUntil: null }, { merge: true });
+    tx.set(exportRef, {
+      ...exportState,
+      lastErrorDetails,
+      lastPayloadFingerprint: result.payloadFingerprint ?? null,
+      leaseUntil: null,
+    }, { merge: true });
     tx.set(orderRef, { shipping: { export: exportState } }, { merge: true });
   });
   return { ...exportState, lastErrorDetails };
@@ -1095,6 +1176,10 @@ export async function exportShippingOrder({
   const quote = await loadCanonicalShippingQuote({
     db, collectionLojas, storeId, provider, order, orderCreateTimeMs, nowMs: now(),
   });
+  const built = quote.ok
+    ? buildShippingOrder({ order, storeId, orderId, provider, sender: secrets.sender, quote: quote.quote })
+    : null;
+  const payloadFingerprint = built?.ok ? shippingPayloadFingerprint(provider, built.shippingOrder) : null;
 
   const reserve = await reserveShippingExport({
     db,
@@ -1107,7 +1192,21 @@ export async function exportShippingOrder({
     nowMs: now(),
     resolution,
     actorUid,
+    payloadFingerprint,
   });
+  if (reserve.action === "skip" && reserve.reason === "retry_data_unchanged") {
+    emitShippingExportLog({
+      provider, storeId, orderId, operationId: reserve.operationId, trigger,
+      status: "skipped", reason: "retry_data_unchanged",
+      errorCode: SHIPPING_EXPORT_ERROR.SHIPPING_RETRY_DATA_UNCHANGED,
+    });
+    return {
+      skipped: true,
+      reason: "retry_data_unchanged",
+      errorCode: SHIPPING_EXPORT_ERROR.SHIPPING_RETRY_DATA_UNCHANGED,
+      addressCorrectionRequired: reserve.record?.addressCorrectionRequired === true,
+    };
+  }
   if (reserve.action === "noop") {
     return { ok: true, idempotent: true, status: SHIPPING_EXPORT_STATUS.EXPORTED, record: reserve.record };
   }
@@ -1123,7 +1222,7 @@ export async function exportShippingOrder({
   const operationId = reserve.operationId;
   const finish = async (result, providerStatus = null) => {
     const state = await finalizeShippingExport({
-      db, collectionLojas, storeId, orderId, provider, operationId, result,
+      db, collectionLojas, storeId, orderId, provider, operationId, result: { ...result, payloadFingerprint },
     });
     emitShippingExportLog({
       provider,
@@ -1154,11 +1253,22 @@ export async function exportShippingOrder({
     return finish({ status: SHIPPING_EXPORT_STATUS.FAILED, errorCode: quote.code });
   }
 
-  const built = buildShippingOrder({
-    order, storeId, orderId, provider, sender: secrets.sender, quote: quote.quote,
-  });
   if (!built.ok) {
     return finish({ status: SHIPPING_EXPORT_STATUS.FAILED, errorCode: built.code });
+  }
+  const addressQuality = validateRecipientAddressQuality(built.shippingOrder.recipient);
+  if (!addressQuality.ok) {
+    return finish({
+      status: SHIPPING_EXPORT_STATUS.FAILED,
+      errorCode: addressQuality.code,
+      errorDetails: {
+        source: "preflight",
+        rule: addressQuality.rule,
+        fieldPaths: addressQuality.fieldPaths,
+        errorCount: addressQuality.fieldPaths.length,
+        errorClass: addressQuality.rule,
+      },
+    });
   }
   if (provider === SHIPPING_PROVIDER.MELHOR_ENVIO) {
     if (resolveSenderIdentity(built.shippingOrder.sender).type === SENDER_IDENTITY.AMBIGUOUS) {
@@ -1309,6 +1419,63 @@ const SENDER_SAVE_ERROR_BY_REASON = {
   cnpj_required: { code: SHIPPING_EXPORT_ERROR.SENDER_CNPJ_REQUIRED, message: "Informe um CNPJ válido do remetente." },
 };
 
+/** Auditoria de envio (só Admin SDK; sem regra de leitura para o cliente). */
+export const SHIPPING_AUDIT_COL = "shipping_audit";
+export const DELIVERY_ADDRESS_FIELDS = ["street", "number", "complement", "district", "city", "state", "postalCode"];
+const DELIVERY_ADDRESS_MAX_LENGTH = { street: 120, number: 20, complement: 60, district: 80, city: 80 };
+const DELIVERY_ADDRESS_FIELD_MESSAGE = {
+  street: "Informe o nome completo da rua.",
+  number: "Informe o número.",
+  district: "Informe o bairro.",
+  city: "Informe a cidade.",
+  state: "Informe a UF.",
+  postalCode: "Informe um CEP válido com 8 dígitos.",
+};
+
+const cleanText = (v, max) => String(v ?? "")
+  .replace(/[\u0000-\u001f\u007f]/g, " ")
+  .replace(/\s+/g, " ")
+  .trim()
+  .slice(0, max);
+
+/** Endereço enviado pelo lojista em "Corrigir endereço"; mesma regra interna da exportação. */
+export function validateDeliveryAddressInput(raw) {
+  const a = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const address = {
+    street: cleanText(a.street, DELIVERY_ADDRESS_MAX_LENGTH.street),
+    number: cleanText(a.number, DELIVERY_ADDRESS_MAX_LENGTH.number),
+    complement: cleanText(a.complement, DELIVERY_ADDRESS_MAX_LENGTH.complement),
+    district: cleanText(a.district, DELIVERY_ADDRESS_MAX_LENGTH.district),
+    city: cleanText(a.city, DELIVERY_ADDRESS_MAX_LENGTH.city),
+    state: cleanText(a.state, 2).toUpperCase(),
+    postalCode: normalizeCep(a.postalCode),
+  };
+  const fields = [];
+  if (meaningfulLength(address.street) < MASTERPALM_ADDRESS_MIN_LENGTH.address) fields.push("street");
+  if (!address.number) fields.push("number");
+  if (meaningfulLength(address.district) < MASTERPALM_ADDRESS_MIN_LENGTH.district) fields.push("district");
+  if (meaningfulLength(address.city) < MASTERPALM_ADDRESS_MIN_LENGTH.city) fields.push("city");
+  if (!Object.prototype.hasOwnProperty.call(CEP_RANGES_BY_UF, address.state)) fields.push("state");
+  if (!isValidCep(address.postalCode)) fields.push("postalCode");
+  if (fields.length === 0 && !cepMatchesUf(address.postalCode, address.state)) {
+    return {
+      ok: false,
+      code: SHIPPING_EXPORT_ERROR.RECIPIENT_ADDRESS_INVALID,
+      fields: ["postalCode", "state"],
+      message: "O CEP não corresponde à UF informada.",
+    };
+  }
+  if (fields.length > 0) {
+    return {
+      ok: false,
+      code: SHIPPING_EXPORT_ERROR.RECIPIENT_ADDRESS_INVALID,
+      fields,
+      message: DELIVERY_ADDRESS_FIELD_MESSAGE[fields[0]],
+    };
+  }
+  return { ok: true, address };
+}
+
 function maskTail(d) {
   return d.length >= 4 ? `••••${d.slice(-4)}` : d ? "••••" : "";
 }
@@ -1409,11 +1576,150 @@ export function createShippingExportHandlers(deps) {
       resolution: uncertain ? resolution : null,
       actorUid: uid,
     });
+    if (result.reason === "retry_data_unchanged") {
+      throw new HttpsError("failed-precondition", SHIPPING_RETRY_DATA_UNCHANGED_MESSAGE, {
+        code: SHIPPING_EXPORT_ERROR.SHIPPING_RETRY_DATA_UNCHANGED,
+        addressCorrectionRequired: result.addressCorrectionRequired === true,
+      });
+    }
     return {
       ok: result.ok === true,
       status: result.status ?? null,
       reason: result.reason ?? null,
       errorCode: result.lastErrorCode ?? null,
+      addressCorrectionRequired: result.addressCorrectionRequired === true,
+    };
+  }
+
+  /**
+   * Corrige o endereço de entrega de um pré-pedido cujo envio falhou ou nunca foi exportado.
+   * Só admin/dono da loja do pedido. Não toca na cotação (`shipping_quotes`): com CEP diferente
+   * do cotado o próximo envio falha com SHIPPING_QUOTE_DESTINATION_MISMATCH, sem POST.
+   * Auditoria e logs só com hashes e nomes de campos.
+   */
+  async function updatePrePedidoDeliveryAddress() {
+    const { lojaId, orderId, address } = request.data ?? {};
+    const { uid, lojaId: storeId } = await requireStoreAdmin(lojaId);
+    const oid = str(orderId);
+    if (!oid || oid.includes("/")) throw new HttpsError("invalid-argument", "Informe o pedido.");
+    await checkRateLimit("updatePrePedidoDeliveryAddress", getCallableIdentifier(request));
+
+    const checked = validateDeliveryAddressInput(address);
+    if (!checked.ok) {
+      throw new HttpsError("invalid-argument", checked.message, {
+        code: checked.code,
+        fields: checked.fields,
+      });
+    }
+    const next = checked.address;
+
+    const storeRef = lojaRef(db, collectionLojas, storeId);
+    const orderRef = storeRef.collection("pre_pedidos").doc(oid);
+    const notAllowed = () => new HttpsError(
+      "failed-precondition",
+      "O endereço deste pedido não pode mais ser alterado.",
+      { code: SHIPPING_EXPORT_ERROR.SHIPPING_ADDRESS_EDIT_NOT_ALLOWED },
+    );
+
+    const outcome = await db.runTransaction(async (tx) => {
+      const orderSnap = await tx.get(orderRef);
+      if (!orderSnap.exists) throw new HttpsError("not-found", "Pedido não encontrado.");
+      const order = orderSnap.data() || {};
+      const req = classifyShippingRequirement(order);
+      if (!req.required) throw notAllowed();
+      const exportRef = storeRef.collection(SHIPPING_PREORDER_COL).doc(shippingExportDocId(req.provider, oid));
+      const legacyRef = storeRef.collection(SHIPPING_PREORDER_COL).doc(buildShippingPreOrderDocId(req.provider, oid));
+      const exportSnap = await tx.get(exportRef);
+      const legacySnap = await tx.get(legacyRef);
+      if (legacySnap.exists || (order.shippingPreOrder && typeof order.shippingPreOrder === "object")) {
+        throw notAllowed();
+      }
+      const ledger = exportSnap.exists ? exportSnap.data() || {} : null;
+      if (ledger && (ledger.status !== SHIPPING_EXPORT_STATUS.FAILED || str(ledger.providerShipmentId))) {
+        throw notAllowed();
+      }
+
+      const cur = order.cliente?.endereco && typeof order.cliente.endereco === "object" ? order.cliente.endereco : {};
+      const current = {
+        street: str(cur.rua ?? cur.logradouro),
+        number: str(cur.numero),
+        complement: str(cur.complemento),
+        district: str(cur.bairro),
+        city: str(cur.cidade),
+        state: str(cur.estado ?? cur.uf).toUpperCase(),
+        postalCode: normalizeCep(cur.cep),
+      };
+      const changedFields = DELIVERY_ADDRESS_FIELDS.filter((f) => current[f] !== next[f]);
+      if (changedFields.length === 0) return { changedFields, orderBefore: order };
+
+      const cepFmt = `${next.postalCode.slice(0, 5)}-${next.postalCode.slice(5)}`;
+      const patch = {
+        "cliente.endereco.rua": next.street,
+        "cliente.endereco.numero": next.number,
+        "cliente.endereco.complemento": next.complement,
+        "cliente.endereco.bairro": next.district,
+        "cliente.endereco.cidade": next.city,
+        "cliente.endereco.estado": next.state,
+        "cliente.endereco.cep": cepFmt,
+      };
+      if (typeof order.cliente?.enderecoFormatado === "string") {
+        patch["cliente.enderecoFormatado"] = `CEP ${cepFmt} - ${next.street}, ${next.number} - ${next.district}, ${next.city}`
+          + (next.complement ? ` (${next.complement})` : "");
+      }
+      if (ledger) patch["shipping.export.addressCorrectionRequired"] = false;
+      tx.update(orderRef, patch);
+      if (ledger) tx.set(exportRef, { addressCorrectionRequired: false }, { merge: true });
+      tx.set(storeRef.collection(SHIPPING_AUDIT_COL).doc(), {
+        event: "delivery_address_edited",
+        orderHash: shortHash(oid),
+        storeHash: shortHash(storeId),
+        actorHash: shortHash(uid),
+        changedFields,
+        at: FieldValue.serverTimestamp(),
+      });
+      return {
+        changedFields,
+        orderBefore: order,
+        orderAfter: {
+          ...order,
+          cliente: {
+            ...(order.cliente ?? {}),
+            endereco: {
+              ...cur,
+              rua: next.street,
+              numero: next.number,
+              complemento: next.complement,
+              bairro: next.district,
+              cidade: next.city,
+              estado: next.state,
+              cep: cepFmt,
+            },
+          },
+        },
+      };
+    });
+
+    if (outcome.changedFields.length > 0) {
+      console.log(JSON.stringify({
+        event: "DELIVERY_ADDRESS_EDITED",
+        orderHash: shortHash(oid),
+        storeHash: shortHash(storeId),
+        actorHash: shortHash(uid),
+        changedFields: outcome.changedFields,
+      }));
+    }
+    const orderForQuote = outcome.orderAfter ?? outcome.orderBefore;
+    const provider = resolveShippingProviderFromOrder(orderForQuote);
+    const snap = await orderRef.get();
+    const createTimeMs = typeof snap.createTime?.toMillis === "function" ? snap.createTime.toMillis() : NaN;
+    const quote = await loadCanonicalShippingQuote({
+      db, collectionLojas, storeId, provider, order: orderForQuote, orderCreateTimeMs: createTimeMs, nowMs: now(),
+    });
+    return {
+      ok: true,
+      changedFields: outcome.changedFields,
+      quoteValid: quote.ok === true,
+      quoteErrorCode: quote.ok ? null : quote.code,
     };
   }
 
@@ -1508,5 +1814,10 @@ export function createShippingExportHandlers(deps) {
     return { ok: true };
   }
 
-  return { retryShippingExport, shippingGetAutomationConfig, shippingSaveAutomationConfig };
+  return {
+    retryShippingExport,
+    updatePrePedidoDeliveryAddress,
+    shippingGetAutomationConfig,
+    shippingSaveAutomationConfig,
+  };
 }
