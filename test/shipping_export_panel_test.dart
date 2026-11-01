@@ -61,6 +61,23 @@ void main() {
       expect(find.text('Não foi possível enviar o frete ao Melhor Envio.'), findsOneWidget);
     });
 
+    testWidgets('ME failed → botão aparece; SF failed → botão NÃO aparece nesta release', (tester) async {
+      await _pump(tester, _order(provider: 'melhor_envio'));
+      expect(_retryButton, findsOneWidget);
+      await _pump(tester, _order(provider: 'superfrete', errorCode: 'PROVIDER_EXPORT_CONTRACT_NOT_VERIFIED'));
+      await tester.pumpAndSettle();
+      expect(_retryButton, findsNothing);
+      expect(find.text('Não foi possível enviar o frete à SuperFrete.'), findsOneWidget);
+      expect(find.textContaining('em homologação'), findsOneWidget);
+    });
+
+    testWidgets('SF unknown → sem reenvio; só conferir/confirmar carrinho', (tester) async {
+      await _pump(tester, _order(provider: 'superfrete', exportStatus: 'unknown', errorCode: null));
+      expect(_retryButton, findsNothing);
+      expect(find.text('Não está no carrinho — enviar'), findsNothing);
+      expect(find.text('Já está no carrinho'), findsOneWidget);
+    });
+
     testWidgets('exported → botão não aparece', (tester) async {
       await _pump(tester, _order(exportStatus: 'exported', errorCode: null));
       expect(_retryButton, findsNothing);
@@ -251,6 +268,8 @@ void main() {
       expect(show(orderStatus: 'pendente'), isFalse);
       expect(show(orderStatus: 'cancelado'), isFalse);
       expect(show(provider: 'manual'), isFalse);
+      expect(show(provider: 'superfrete'), isFalse);
+      expect(show(provider: ' Melhor_Envio '), isTrue);
       expect(show(exportStatus: 'unknown'), isFalse);
       expect(show(exportStatus: 'exported'), isFalse);
       expect(show(exportStatus: null), isFalse);
@@ -261,6 +280,10 @@ void main() {
       expect(
         ShippingExportService.cardAttentionText('failed', provider: 'melhor_envio'),
         'Frete não enviado ao Melhor Envio. Toque em Ver para tentar novamente.',
+      );
+      expect(
+        ShippingExportService.cardAttentionText('failed', provider: 'superfrete'),
+        'Frete não enviado à SuperFrete. Toque em Ver para detalhes.',
       );
       expect(ShippingExportService.cardAttentionText('unknown', provider: 'melhor_envio'), contains('não confirmado'));
       expect(ShippingExportService.cardAttentionText('exported', provider: 'melhor_envio'), isNull);

@@ -46,6 +46,16 @@ class _ShippingExportPanelState extends State<ShippingExportPanel> {
   bool _unconfirmed = false;
   String? _notice;
 
+  @override
+  void didUpdateWidget(ShippingExportPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_busy && !identical(oldWidget.orderData, widget.orderData)) {
+      _order = widget.orderData;
+      _unconfirmed = false;
+      _notice = null;
+    }
+  }
+
   static Map<String, dynamic> _map(Object? v) =>
       v is Map ? Map<String, dynamic>.from(v) : <String, dynamic>{};
 
@@ -279,7 +289,7 @@ class _ShippingExportPanelState extends State<ShippingExportPanel> {
                     icon: const Icon(Icons.check, size: 18),
                     label: const Text('Já está no carrinho'),
                   ),
-                if (showResolution)
+                if (showResolution && ShippingExportService.canResendTo(provider))
                   OutlinedButton.icon(
                     onPressed: _busy
                         ? null

@@ -63,7 +63,12 @@ class ShippingExportService {
     'finalizado',
   };
 
-  static const Set<String> supportedProviders = {'melhor_envio', 'superfrete'};
+  /// Provedores com reenvio pelo lojista. SuperFrete fica fora enquanto a
+  /// exportação estiver em homologação (o servidor recusa o envio).
+  static const Set<String> retryProviders = {'melhor_envio'};
+
+  static bool canResendTo(Object? provider) =>
+      retryProviders.contains(_norm(provider));
 
   static String _norm(Object? value) =>
       (value ?? '').toString().trim().toLowerCase();
@@ -80,7 +85,7 @@ class ShippingExportService {
       canManage &&
       _norm(exportStatus) == 'failed' &&
       _norm(shipmentId).isEmpty &&
-      supportedProviders.contains(_norm(provider)) &&
+      canResendTo(provider) &&
       confirmedOrderStatuses.contains(_norm(orderStatus));
 
   /// Falha ou resultado incerto: o lojista precisa agir.
@@ -93,7 +98,9 @@ class ShippingExportService {
     final destino = provider == 'superfrete' ? 'à $label' : 'ao $label';
     switch (status) {
       case 'failed':
-        return 'Frete não enviado $destino. Toque em Ver para tentar novamente.';
+        return canResendTo(provider)
+            ? 'Frete não enviado $destino. Toque em Ver para tentar novamente.'
+            : 'Frete não enviado $destino. Toque em Ver para detalhes.';
       case 'unknown':
         return 'Envio $destino não confirmado. Toque em Ver para conferir.';
       default:
