@@ -24,10 +24,14 @@ void main() {
       );
     });
 
-    test('falha mostra mensagem padrão', () {
+    test('falha nomeia o provedor', () {
       expect(
         ShippingExportService.statusLines('failed', provider: 'melhor_envio'),
-        ['Não foi possível enviar este frete automaticamente.'],
+        ['Não foi possível enviar o frete ao Melhor Envio.'],
+      );
+      expect(
+        ShippingExportService.statusLines('failed', provider: 'superfrete'),
+        ['Não foi possível enviar o frete à SuperFrete.'],
       );
     });
 
@@ -115,12 +119,14 @@ void main() {
 
   group('pre_pedidos_screen — seção ENVIO', () {
     late String src;
+    late String screen;
     setUp(() {
-      src = File('lib/screens/pre_pedidos_screen.dart').readAsStringSync();
+      src = File('lib/widgets/shipping_export_panel.dart').readAsStringSync();
+      screen = File('lib/screens/pre_pedidos_screen.dart').readAsStringSync();
     });
 
     test('seção nova com retry, resolução manual e links oficiais na raiz do provedor', () {
-      expect(src, contains('_buildShippingExportSection'));
+      expect(screen, contains('_buildShippingExportPanel(dados)'));
       expect(src, contains("'Tentar novamente'"));
       expect(src, contains("'Verificar carrinho'"));
       expect(src, contains("'Já está no carrinho'"));
@@ -137,7 +143,7 @@ void main() {
     });
 
     test('seção legada continua para pedidos com shippingPreOrder', () {
-      expect(src, contains('_buildShippingPreOrderSection(dados)'));
+      expect(screen, contains('_buildShippingPreOrderSection(dados)'));
     });
   });
 

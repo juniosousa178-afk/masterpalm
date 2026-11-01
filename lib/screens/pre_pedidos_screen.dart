@@ -29,6 +29,7 @@ import '../utils/limpar_firestore.dart';
 import '../services/ai_loja_service.dart';
 import '../services/ia_uso_limite_service.dart';
 import '../widgets/premio_roleta_vendedor_card.dart';
+import '../widgets/shipping_export_panel.dart';
 import '../widgets/pedido_cliente_snapshot_panel.dart';
 import '../widgets/pedido_timeline_widget.dart';
 import '../widgets/communication_history_panel.dart';
@@ -72,6 +73,7 @@ class _PrePedidosScreenState extends State<PrePedidosScreen>
   bool _isOffline = false;
   bool _initialPedidoHighlightShown = false;
   bool _confirmandoPedido = false;
+  bool _podeGerenciarEnvio = false;
 
   @override
   void initState() {
@@ -126,6 +128,10 @@ class _PrePedidosScreenState extends State<PrePedidosScreen>
       final sessao = await Hive.openBox('sessao');
       final tipo =
           (sessao.get('tipo_usuario') ?? 'vendedor').toString().toLowerCase();
+
+      if (mounted && tipo != 'vendedor') {
+        setState(() => _podeGerenciarEnvio = true);
+      }
 
       // Vendedor NUNCA pode acessar pré-pedidos
       if (tipo == 'vendedor') {
@@ -1555,6 +1561,7 @@ class _PrePedidosScreenState extends State<PrePedidosScreen>
             ),
           ),
 
+          _buildCardEnvioAviso(prePedido),
           _buildCardAcoes(prePedido, status, prePedidoId),
         ],
       ),
@@ -1724,6 +1731,15 @@ class _PrePedidosScreenState extends State<PrePedidosScreen>
         podeExibirAtualizacaoStatusOperacional(status) ||
         (isPendente && pagoGateway);
     final total = (dados['total'] as num?)?.toDouble() ?? 0.0;
+    final legacyPreOrder =
+        dados['shippingPreOrder'] is Map && dados['shipping'] is! Map;
+    final Widget? envioSection = !_temShippingPreOrder(dados)
+        ? null
+        : legacyPreOrder
+            ? _buildShippingPreOrderSection(dados)
+            : _buildShippingExportPanel(dados);
+    final envioAtencao = !legacyPreOrder &&
+        ShippingExportService.needsAttention(_shippingExportStatus(dados));
 
     if (!mounted) return;
 
@@ -1786,6 +1802,11 @@ class _PrePedidosScreenState extends State<PrePedidosScreen>
                       const SizedBox(height: 8),
                       _buildDetalhePedidoResumo(dados, total),
 
+                      if (envioSection != null && envioAtencao) ...[
+                        const SizedBox(height: 16),
+                        envioSection,
+                      ],
+
                       const SizedBox(height: 24),
 
                       _buildSectionTitle(Icons.person, 'Cliente'),
@@ -1821,12 +1842,9 @@ class _PrePedidosScreenState extends State<PrePedidosScreen>
                       const SizedBox(height: 8),
                       _buildDetalheEntrega(dados['frete']),
 
-                      if (_temShippingPreOrder(dados)) ...[
+                      if (envioSection != null && !envioAtencao) ...[
                         const SizedBox(height: 16),
-                        dados['shippingPreOrder'] is Map &&
-                                dados['shipping'] is! Map
-                            ? _buildShippingPreOrderSection(dados)
-                            : _buildShippingExportSection(dados),
+                        envioSection,
                       ],
 
                       const SizedBox(height: 24),
@@ -2304,234 +2322,60 @@ class _PrePedidosScreenState extends State<PrePedidosScreen>
     );
   }
 
-  static const Map<String, String> _shippingProviderSiteUrls = {
-    'melhor_envio': 'https://melhorenvio.com.br/',
-    'superfrete': 'https://superfrete.com/',
-  };
+  Widget _buildShippingExportPanel(Map<String, dynamic> dados) {
+    final pedidoId = (dados['id'] ?? '').toString();
+    return ShippingExportPanel(
+      key: ValueKey('shipping-export-$pedidoId'),
+      orderData: dados,
+      canManage: _podeGerenciarEnvio,
+      onRetry: ({resolution}) => ShippingExportService.retryExport(
+        lojaId: widget.lojaId,
+        orderId: pedidoId,
+        resolution: resolution,
+      ),
+      onReload: () => PrePedidoService.buscarPrePedido(
+        lojaId: widget.lojaId,
+        prePedidoId: pedidoId,
+      ),
+    );
+  }
 
-  Widget _buildShippingExportSection(Map<String, dynamic> dados) {
-    final shipping = dados['shipping'] is Map
-        ? Map<String, dynamic>.from(dados['shipping'] as Map)
-        : <String, dynamic>{};
-    final exportState = shipping['export'] is Map
-        ? Map<String, dynamic>.from(shipping['export'] as Map)
-        : <String, dynamic>{};
-    final frete = dados['frete'] is Map
-        ? Map<String, dynamic>.from(dados['frete'] as Map)
-        : <String, dynamic>{};
+  String? _shippingExportStatus(Map<String, dynamic> dados) {
+    final shipping = dados['shipping'];
+    final export = shipping is Map ? shipping['export'] : null;
+    return export is Map ? export['status']?.toString() : null;
+  }
 
-    final provider =
-        (shipping['provider'] ?? frete['plataforma'] ?? '').toString();
-    final status = exportState['status']?.toString();
-    final errorCode = exportState['lastErrorCode']?.toString();
-    final serviceName =
-        (shipping['serviceName'] ?? frete['nome'] ?? '').toString();
-    final carrierName = (shipping['carrierName'] ?? '').toString();
-    final servico = [carrierName, serviceName]
-        .where((s) => s.trim().isNotEmpty)
-        .toSet()
-        .join(' ');
-    final price = shipping['price'] ?? frete['valor'];
-    final deadline = shipping['deadline'];
-    final providerLabel = ShippingExportService.providerLabel(provider);
-    final statusLines = ShippingExportService.statusLines(
-      status,
+  Widget _buildCardEnvioAviso(Map<String, dynamic> prePedido) {
+    final shipping = prePedido['shipping'];
+    final provider = shipping is Map ? shipping['provider']?.toString() : null;
+    final texto = ShippingExportService.cardAttentionText(
+      _shippingExportStatus(prePedido),
       provider: provider,
-      reconciledManually: exportState['reconciledManually'] == true,
     );
-    final needsResolution = ShippingExportService.needsResolution(status);
-    final errorMsg =
-        ShippingExportService.messageForErrorCode(errorCode, provider: provider);
-    final isError = status == 'failed' || status == 'unknown';
-    final siteUrl = _shippingProviderSiteUrls[provider];
-    final muted = TextStyle(fontSize: 12, color: Colors.grey.shade700);
-
+    if (texto == null) return const SizedBox.shrink();
     return Container(
-      padding: const EdgeInsets.all(12),
+      margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
-        color: _surfaceColor,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.grey.shade300),
+        color: Colors.orange.shade50,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: Colors.orange.shade200),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      child: Row(
         children: [
-          Text(
-            'ENVIO',
-            style: TextStyle(
-              fontWeight: FontWeight.w700,
-              letterSpacing: 0.5,
-              color: Colors.grey.shade800,
+          Icon(Icons.local_shipping_outlined,
+              size: 16, color: Colors.orange.shade800),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              texto,
+              style: TextStyle(fontSize: 12, color: Colors.orange.shade900),
             ),
-          ),
-          const SizedBox(height: 8),
-          Text(providerLabel,
-              style: const TextStyle(fontWeight: FontWeight.w600)),
-          if (servico.isNotEmpty) Text(servico),
-          if (price is num) ...[
-            const SizedBox(height: 6),
-            Text('Frete pago pelo cliente:', style: muted),
-            Text('R\$ ${price.toStringAsFixed(2).replaceAll('.', ',')}'),
-          ],
-          if (deadline is num && deadline > 0) ...[
-            const SizedBox(height: 6),
-            Text('Prazo informado:', style: muted),
-            Text('${deadline.toInt()} dias úteis'),
-          ],
-          const SizedBox(height: 6),
-          Text('Status:', style: muted),
-          for (final line in statusLines)
-            Text(
-              line,
-              style: isError
-                  ? TextStyle(color: Colors.orange.shade800)
-                  : null,
-            ),
-          if (isError && errorMsg.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text(
-                errorMsg,
-                style: TextStyle(fontSize: 12, color: Colors.orange.shade800),
-              ),
-            ),
-          if (ShippingExportService.canRetry(status) ||
-              needsResolution ||
-              (status == 'exported' && siteUrl != null)) ...[
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                if (ShippingExportService.canRetry(status))
-                  OutlinedButton.icon(
-                    onPressed: () => _retryShippingExport(dados),
-                    icon: const Icon(Icons.refresh, size: 18),
-                    label: const Text('Tentar novamente'),
-                  ),
-                if (needsResolution && siteUrl != null)
-                  OutlinedButton.icon(
-                    onPressed: () => _abrirSiteProvedorFrete(siteUrl),
-                    icon: const Icon(Icons.open_in_new, size: 18),
-                    label: const Text('Verificar carrinho'),
-                  ),
-                if (needsResolution)
-                  OutlinedButton.icon(
-                    onPressed: () => _resolverEnvioIncerto(
-                      dados,
-                      ShippingExportResolution.alreadyInCart,
-                    ),
-                    icon: const Icon(Icons.check, size: 18),
-                    label: const Text('Já está no carrinho'),
-                  ),
-                if (needsResolution)
-                  OutlinedButton.icon(
-                    onPressed: () => _resolverEnvioIncerto(
-                      dados,
-                      ShippingExportResolution.notInCart,
-                    ),
-                    icon: const Icon(Icons.send, size: 18),
-                    label: const Text('Não está no carrinho — enviar'),
-                  ),
-                if (status == 'exported' && siteUrl != null)
-                  OutlinedButton.icon(
-                    onPressed: () => _abrirSiteProvedorFrete(siteUrl),
-                    icon: const Icon(Icons.open_in_new, size: 18),
-                    label: Text(provider == 'superfrete'
-                        ? 'Abrir na SuperFrete'
-                        : 'Abrir no Melhor Envio'),
-                  ),
-              ],
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  /// Resultado incerto: o lojista confere o carrinho do provedor e decide.
-  Future<void> _resolverEnvioIncerto(
-    Map<String, dynamic> dados,
-    ShippingExportResolution resolution,
-  ) async {
-    final provider = (dados['shipping'] is Map
-            ? (dados['shipping'] as Map)['provider']
-            : null)
-        ?.toString();
-    final label = ShippingExportService.providerLabel(provider);
-    final enviar = resolution == ShippingExportResolution.notInCart;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(enviar ? 'Enviar novamente?' : 'Marcar como enviado?'),
-        content: Text(
-          enviar
-              ? 'Confirme que você verificou o carrinho do $label e este envio não está lá. '
-                  'Se estiver, ele ficará duplicado.'
-              : 'Confirme que este envio já está no carrinho do $label. '
-                  'Nenhum novo envio será criado.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancelar'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text(enviar ? 'Enviar' : 'Confirmar'),
           ),
         ],
       ),
     );
-    if (ok != true || !mounted) return;
-    await _retryShippingExport(dados, resolution: resolution);
-  }
-
-  Future<void> _retryShippingExport(
-    Map<String, dynamic> dados, {
-    ShippingExportResolution? resolution,
-  }) async {
-    final pedidoId = dados['id']?.toString() ?? '';
-    if (pedidoId.isEmpty) return;
-    _showModernSnackBar('Enviando frete...');
-    final res = await ShippingExportService.retryExport(
-      lojaId: widget.lojaId,
-      orderId: pedidoId,
-      resolution: resolution,
-    );
-    if (!mounted) return;
-    if (res['ok'] == true) {
-      _showModernSnackBar(
-        resolution == ShippingExportResolution.alreadyInCart
-            ? 'Envio marcado como presente no carrinho.'
-            : 'Frete enviado. Aguardando compra da etiqueta.',
-      );
-    } else {
-      final code = res['errorCode']?.toString();
-      final provider = (dados['shipping'] is Map
-              ? (dados['shipping'] as Map)['provider']
-              : null)
-          ?.toString();
-      final detail =
-          ShippingExportService.messageForErrorCode(code, provider: provider);
-      _showModernSnackBar(
-        detail.isNotEmpty
-            ? detail
-            : (res['message'] ?? ShippingExportService.exportFailedMessage)
-                .toString(),
-        isWarning: true,
-      );
-    }
-    setState(() {});
-  }
-
-  Future<void> _abrirSiteProvedorFrete(String url) async {
-    try {
-      await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
-    } catch (e) {
-      logW('Abrir site do provedor de frete falhou (type=${e.runtimeType})');
-      _showModernSnackBar('Não foi possível abrir o site.', isError: true);
-    }
   }
 
   Future<void> _retryShippingPreOrder(Map<String, dynamic> dados) async {

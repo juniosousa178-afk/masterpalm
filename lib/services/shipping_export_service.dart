@@ -2,6 +2,8 @@
 // Exportação automática do frete (carrinho Melhor Envio/SuperFrete) — feita no
 // backend (onPrePedidoShippingExport). Aqui só leitura de estado, retry e config.
 
+import 'dart:async';
+
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/foundation.dart';
 
@@ -43,6 +45,62 @@ class ShippingExportService {
   static const String exportFailedMessage =
       'Não foi possível enviar este frete automaticamente.';
 
+  /// Resposta do retry não chegou (timeout/rede): o servidor pode ter enviado.
+  static const String unconfirmedResultMessage =
+      'Não foi possível confirmar o resultado. Feche e abra o pedido para ver o '
+      'status atualizado antes de tentar de novo.';
+
+  /// Espelha `CONFIRMED_ORDER_STATUSES` do servidor (functions/src/shippingExport.js).
+  static const Set<String> confirmedOrderStatuses = {
+    'confirmado',
+    'paid',
+    'pago',
+    'aprovado',
+    'embalando',
+    'em_preparacao',
+    'enviado',
+    'entregue',
+    'finalizado',
+  };
+
+  static const Set<String> supportedProviders = {'melhor_envio', 'superfrete'};
+
+  static String _norm(Object? value) =>
+      (value ?? '').toString().trim().toLowerCase();
+
+  /// "Tentar novamente": falha definitiva, nada criado no provedor, pedido confirmado
+  /// e usuário que gerencia a loja. Não depende da flag de envio automático.
+  static bool showRetry({
+    required bool canManage,
+    required Object? orderStatus,
+    required Object? provider,
+    required Object? exportStatus,
+    required Object? shipmentId,
+  }) =>
+      canManage &&
+      _norm(exportStatus) == 'failed' &&
+      _norm(shipmentId).isEmpty &&
+      supportedProviders.contains(_norm(provider)) &&
+      confirmedOrderStatuses.contains(_norm(orderStatus));
+
+  /// Falha ou resultado incerto: o lojista precisa agir.
+  static bool needsAttention(String? status) =>
+      status == 'failed' || status == 'unknown';
+
+  /// Aviso curto no card da lista de pedidos.
+  static String? cardAttentionText(String? status, {String? provider}) {
+    final label = providerLabel(provider);
+    final destino = provider == 'superfrete' ? 'à $label' : 'ao $label';
+    switch (status) {
+      case 'failed':
+        return 'Frete não enviado $destino. Toque em Ver para tentar novamente.';
+      case 'unknown':
+        return 'Envio $destino não confirmado. Toque em Ver para conferir.';
+      default:
+        return null;
+    }
+  }
+
   static String providerLabel(String? provider) {
     switch (provider) {
       case 'superfrete':
@@ -81,7 +139,7 @@ class ShippingExportService {
       case 'exporting':
         return ['Enviando $destino...'];
       case 'failed':
-        return [exportFailedMessage];
+        return ['Não foi possível enviar o frete $destino.'];
       case 'unknown':
         return [uncertainMessage(provider)];
       case 'not_required':
@@ -212,12 +270,27 @@ class ShippingExportService {
       if (e.code == 'failed-precondition' || e.code == 'resource-exhausted') {
         return {'ok': false, 'message': e.message ?? exportFailedMessage};
       }
-      return {'ok': false, 'message': exportFailedMessage};
+      if (_definiteCallableErrors.contains(e.code)) {
+        return {'ok': false, 'message': exportFailedMessage};
+      }
+      return {'ok': false, 'uncertain': true, 'message': unconfirmedResultMessage};
+    } on TimeoutException {
+      return {'ok': false, 'uncertain': true, 'message': unconfirmedResultMessage};
     } catch (e) {
       debugPrint('[ShippingExport] retry falhou (type=${e.runtimeType})');
-      return {'ok': false, 'message': exportFailedMessage};
+      return {'ok': false, 'uncertain': true, 'message': unconfirmedResultMessage};
     }
   }
+
+  /// Recusas antes de qualquer envio; o resto (internal, unavailable, deadline...) é incerto.
+  static const Set<String> _definiteCallableErrors = {
+    'invalid-argument',
+    'not-found',
+    'unauthenticated',
+    'already-exists',
+    'out-of-range',
+    'unimplemented',
+  };
 
   static Future<Map<String, dynamic>?> getAutomationConfig({
     required String lojaId,
