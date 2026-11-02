@@ -687,6 +687,10 @@ class _PublicCatalogScreenState extends State<PublicCatalogScreen> {
   /// Merge draft/published para [CatalogPublicUrlService] (domínio próprio nos links).
   Map<String, dynamic> _catalogUrlConfigMerge = const {};
 
+  /// Domínio próprio confirmado em `catalog_domains` (só links de compartilhamento).
+  String? _shareDomainHost;
+  String _shareDomainSig = '';
+
   /// Descarta respostas antigas de [mergeDraftConfigDomainForCatalogUrls].
   int _catalogUrlDraftEnrichSeq = 0;
 
@@ -2173,7 +2177,7 @@ class _PublicCatalogScreenState extends State<PublicCatalogScreen> {
                 onAdd: (it) => _addToCart(it, produtos),
                 onAbrirCarrinho: null,
                 catalogShareUrl: CatalogShareService.buildUrlWithParams(
-                  _publicCatalogShareBase(),
+                  _publicCatalogShareLinkBase(),
                   ref: widget.vendedorRef,
                   indicacao: widget.indicacaoClienteRef,
                   prod: safeStr(p['slug']).isNotEmpty
@@ -2899,6 +2903,34 @@ class _PublicCatalogScreenState extends State<PublicCatalogScreen> {
     );
   }
 
+  /// Base dos links de compartilhamento (prévia em `/loja/**`); a navegação
+  /// continua em [_publicCatalogShareBase].
+  String _publicCatalogShareLinkBase({String? forLojaId}) {
+    final lid = forLojaId ?? lojaId;
+    return CatalogPublicUrlService.montarUrlCompartilhamento(
+      lojaId: lid,
+      dominioVerificado: lid == _resolvedLojaId ? _shareDomainHost : null,
+    );
+  }
+
+  void _prepararDominioCompartilhamento() {
+    final lid = _resolvedLojaId;
+    if (lid == null || lid.isEmpty) return;
+    final cfg = _catalogUrlConfigMerge;
+    final sig =
+        '$lid|${CatalogPublicUrlService.hostDominioDeclarado(cfg) ?? ''}';
+    if (sig == _shareDomainSig) return;
+    _shareDomainSig = sig;
+    _shareDomainHost = null;
+    CatalogPublicUrlService.verificarDominioCompartilhamento(cfg, lojaId: lid)
+        .then((host) {
+      if (!mounted || _shareDomainSig != sig || host == _shareDomainHost) {
+        return;
+      }
+      setState(() => _shareDomainHost = host);
+    });
+  }
+
   void _refreshCatalogCartFormCache(String storeId) {
     if (storeId.isEmpty) return;
     SharedPreferences.getInstance().then((prefs) {
@@ -2941,10 +2973,7 @@ class _PublicCatalogScreenState extends State<PublicCatalogScreen> {
   void _mostrarIndicarAmigoSheet(BuildContext context,
       {required String lojaId, required String clienteId}) {
     final link = CatalogShareService.buildUrlWithParams(
-      CatalogPublicUrlService.montarUrlCatalogoPublico(
-        lojaConfig: _catalogUrlConfigMerge,
-        lojaId: lojaId,
-      ),
+      _publicCatalogShareLinkBase(forLojaId: lojaId),
       indicacao: clienteId,
     );
     showModalBottomSheet(
@@ -5102,6 +5131,7 @@ class _PublicCatalogScreenState extends State<PublicCatalogScreen> {
                 cfg,
                 _catalogUrlConfigMerge,
               );
+              _prepararDominioCompartilhamento();
 
               if (!widget.preview &&
                   CatalogPublicUrlService.tryCustomCatalogPublicRoot(
@@ -7870,7 +7900,7 @@ class _PublicCatalogScreenState extends State<PublicCatalogScreen> {
                                                         catalogShareUrl:
                                                             CatalogShareService
                                                                 .buildUrlWithParams(
-                                                          _publicCatalogShareBase(),
+                                                          _publicCatalogShareLinkBase(),
                                                           ref: widget
                                                               .vendedorRef,
                                                           indicacao: widget
@@ -8164,7 +8194,7 @@ class _PublicCatalogScreenState extends State<PublicCatalogScreen> {
                                                     catalogShareUrl:
                                                         CatalogShareService
                                                             .buildUrlWithParams(
-                                                      _publicCatalogShareBase(),
+                                                      _publicCatalogShareLinkBase(),
                                                       ref: widget.vendedorRef,
                                                       indicacao: widget
                                                           .indicacaoClienteRef,
@@ -8393,7 +8423,7 @@ class _PublicCatalogScreenState extends State<PublicCatalogScreen> {
                                                   catalogShareUrl:
                                                       CatalogShareService
                                                           .buildUrlWithParams(
-                                                    _publicCatalogShareBase(),
+                                                    _publicCatalogShareLinkBase(),
                                                     ref: widget.vendedorRef,
                                                     indicacao: widget
                                                         .indicacaoClienteRef,

@@ -48,7 +48,7 @@ class _CompartilharWhatsAppScreenState
     if (lojaId != null && lojaId.isNotEmpty) {
       try {
         resolved =
-            await CatalogPublicUrlService.montarUrlCatalogoPublicoAsync(lojaId);
+            await CatalogPublicUrlService.montarUrlCompartilhamentoAsync(lojaId);
       } catch (_) {
         resolved = buildPublicCatalogUrl(lojaId);
       }
@@ -64,7 +64,9 @@ class _CompartilharWhatsAppScreenState
   String get _urlCatalogo {
     final url = _catalogUrlResolved ?? buildPublicCatalogUrl(_lojaId);
     if (url == null) return '';
-    return CatalogShareService.buildUrlWithParams(url);
+    return CatalogShareService.withCatalogShareMarker(
+      CatalogShareService.buildUrlWithParams(url),
+    );
   }
 
   void _copiar(String texto) {

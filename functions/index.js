@@ -29,7 +29,7 @@ import {
 } from "./src/catalogShortcutRedirect.js";
 
 import { initializeApp } from "firebase-admin/app";
-import { getFirestore, FieldValue, Timestamp } from "firebase-admin/firestore";
+import { getFirestore, FieldValue, FieldPath, Timestamp } from "firebase-admin/firestore";
 import { getMessaging } from "firebase-admin/messaging";
 import * as admin from "firebase-admin";
 import { getAuth } from "firebase-admin/auth";
@@ -4624,6 +4624,34 @@ export const redirectCatalogo = onRequest(
       return res.redirect(302, catalogShortcutRootUrl(WEB_BASE));
     }
   })
+);
+
+// ============================== PRÉVIA SOCIAL – /loja/** (Open Graph por loja/produto) ==============================
+let catalogSocialMetaHandlerPromise = null;
+
+function loadCatalogSocialMetaHandler() {
+  if (!catalogSocialMetaHandlerPromise) {
+    catalogSocialMetaHandlerPromise = import("./src/catalogSocialMeta.js")
+      .then(({createCatalogSocialMetaHandler, createFirestoreCatalogRepo, emulatorConfigFromEnv}) =>
+        createCatalogSocialMetaHandler({
+          repo: createFirestoreCatalogRepo(db, FieldPath),
+          emulator: emulatorConfigFromEnv(process.env),
+        }))
+      .catch((e) => {
+        catalogSocialMetaHandlerPromise = null;
+        throw e;
+      });
+  }
+  return catalogSocialMetaHandlerPromise;
+}
+
+// Sem secrets: não herda MP_ACCESS_TOKEN/WEB_BASE_URL do setGlobalOptions.
+export const catalogSocialMeta = onRequest(
+  { region: "southamerica-east1", secrets: [], memory: "256MiB", timeoutSeconds: 15 },
+  async (req, res) => {
+    const handler = await loadCatalogSocialMetaHandler();
+    return handler(req, res);
+  }
 );
 
 // ============================== DEV/SEED – CRIAR/ATUALIZAR PEDIDO ==============================

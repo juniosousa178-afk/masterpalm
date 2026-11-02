@@ -22,6 +22,7 @@ import '../utils/responsive.dart';
 import '../services/ai_loja_service.dart';
 import '../services/ia_uso_limite_service.dart';
 import '../services/catalog_public_url_service.dart';
+import '../services/catalog_share_service.dart';
 import '../services/public_store_link_helper.dart';
 import '../services/loja_id_service.dart';
 import '../services/financeiro_hive_store.dart';
@@ -155,7 +156,7 @@ class _MetasComissoesScreenState extends State<MetasComissoesScreen>
 
       try {
         _catalogPublicBaseUrl =
-            await CatalogPublicUrlService.montarUrlCatalogoPublicoAsync(
+            await CatalogPublicUrlService.montarUrlCompartilhamentoAsync(
                 _lojaId!);
       } catch (_) {
         _catalogPublicBaseUrl = buildPublicCatalogUrl(_lojaId);
@@ -494,7 +495,9 @@ class _MetasComissoesScreenState extends State<MetasComissoesScreen>
     final uid = FirebaseAuth.instance.currentUser?.uid;
     final baseUrl = _catalogPublicBaseUrl ?? buildPublicCatalogUrl(_lojaId);
     if (baseUrl == null || uid == null) return const SizedBox.shrink();
-    final link = '$baseUrl?ref=$uid';
+    final link = CatalogShareService.withCatalogShareMarker(
+      CatalogShareService.buildUrlWithParams(baseUrl, ref: uid),
+    );
     return _buildCard(
       child: Padding(
         padding: const EdgeInsets.all(16),

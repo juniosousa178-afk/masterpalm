@@ -13,6 +13,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/venda_tracking.dart';
 import '../utils/text_utils.dart';
 import 'catalog_public_url_service.dart';
+import 'catalog_share_service.dart';
 import 'store_resolver_facade.dart';
 import 'comissao_config_service.dart';
 
@@ -96,16 +97,18 @@ class TrackingService {
           .doc(trackingId)
           .set(tracking.toMap());
 
-      // Montar URL (hosted ou domínio próprio)
+      // Montar URL (hosted ou domínio próprio verificado)
       final baseCatalog =
-          await CatalogPublicUrlService.montarUrlCatalogoPublicoAsync(
+          await CatalogPublicUrlService.montarUrlCompartilhamentoAsync(
         resolvedLojaId,
       );
-      final link = CatalogPublicUrlService.withQueryParameters(baseCatalog, {
-        'v': user.uid,
-        't': token,
-        'tid': trackingId,
-      });
+      final link = CatalogShareService.withCatalogShareMarker(
+        CatalogPublicUrlService.withQueryParameters(baseCatalog, {
+          'v': user.uid,
+          't': token,
+          'tid': trackingId,
+        }),
+      );
 
       debugPrint('🔗 [TRACKING] Link gerado: $link');
       debugPrint('🔗 [TRACKING] Vendedor: $vendedorNome (${user.uid})');

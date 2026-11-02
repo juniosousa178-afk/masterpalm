@@ -2,8 +2,10 @@
 // URL canônica do catálogo público (hosted vs domínio próprio).
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/foundation.dart';
 
 import '../catalog/domain/catalog_custom_domain.dart';
+import 'catalog_domain_resolver.dart' show normalizeCatalogDomainHost;
 import 'store_config_service.dart';
 
 /// Links públicos do catálogo devem passar por este helper. Domínio próprio só
@@ -208,6 +210,136 @@ class CatalogPublicUrlService {
         return '$kDefaultCatalogPublicBase/${Uri.encodeComponent(s)}';
       }
       return '$kDefaultCatalogPublicBase/${Uri.encodeComponent(id)}';
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Links de partilha (prévia por loja/produto em `/loja/**`)
+  // ---------------------------------------------------------------------------
+
+  /// Leitura de `catalog_domains/{docId}`; as Rules só a permitem para
+  /// documentos `status == 'active'` e `verified == true`.
+  @visibleForTesting
+  static Future<Map<String, dynamic>?> Function(String docId)
+      catalogDomainDocLookup = _defaultCatalogDomainDocLookup;
+
+  static Future<Map<String, dynamic>?> _defaultCatalogDomainDocLookup(
+    String docId,
+  ) async {
+    final snap = await FirebaseFirestore.instance
+        .collection('catalog_domains')
+        .doc(docId)
+        .get()
+        .timeout(const Duration(seconds: 4));
+    return snap.exists ? snap.data() : null;
+  }
+
+  static final Map<String, ({String? host, DateTime at})> _shareDomainCache =
+      {};
+  static final Map<String, Future<String?>> _shareDomainInFlight = {};
+
+  @visibleForTesting
+  static void resetShareDomainCacheForTesting() {
+    _shareDomainCache.clear();
+    _shareDomainInFlight.clear();
+  }
+
+  /// Host declarado na config (`dominioCatalogo`), qualquer que seja o
+  /// `dominioStatus`; a confirmação vem de `catalog_domains`.
+  static String? hostDominioDeclarado(Map<String, dynamic> lojaConfig) {
+    final raw =
+        (lojaConfig['dominioCatalogo'] ?? lojaConfig['dominio_catalogo'] ?? '')
+            .toString();
+    final host = normalizeCatalogDomainHost(normalizeCatalogDomainInput(raw));
+    if (host.isEmpty || !host.contains('.')) return null;
+    if (host == 'null' || host == 'undefined') return null;
+    return host;
+  }
+
+  /// Host servido pelo domínio próprio, só se `catalog_domains` o confirmar
+  /// ativo, verificado e desta loja ([lojaId] ou [slug]); senão null.
+  static Future<String?> verificarDominioCompartilhamento(
+    Map<String, dynamic> lojaConfig, {
+    required String lojaId,
+    String? slug,
+  }) {
+    final host = hostDominioDeclarado(lojaConfig);
+    final id = lojaId.trim();
+    if (host == null || id.isEmpty) return Future.value(null);
+    final key = '$id|${slug?.trim() ?? ''}|$host';
+    final cached = _shareDomainCache[key];
+    if (cached != null &&
+        DateTime.now().difference(cached.at) < const Duration(minutes: 10)) {
+      return Future.value(cached.host);
+    }
+    return _shareDomainInFlight[key] ??= () async {
+      String? verified;
+      final owners = {
+        id.toLowerCase(),
+        if (slug != null && slug.trim().isNotEmpty) slug.trim().toLowerCase(),
+      };
+      for (final docId in <String>{host, recommendedCatalogFqdn(host)}) {
+        try {
+          final data = await catalogDomainDocLookup(docId);
+          if (data == null) continue;
+          if (data['status'] != 'active' || data['verified'] != true) continue;
+          final owner = (data['lojaId'] ?? '').toString().trim().toLowerCase();
+          if (owners.contains(owner)) {
+            verified = docId;
+            break;
+          }
+        } catch (_) {
+          // Sem permissão / timeout: não verificado.
+        }
+      }
+      _shareDomainCache[key] = (host: verified, at: DateTime.now());
+      _shareDomainInFlight.remove(key);
+      return verified;
+    }();
+  }
+
+  /// URL base para **compartilhar** a loja: `https://{dominio}/loja/{slug}` com
+  /// [dominioVerificado] (de [verificarDominioCompartilhamento]); sem ele, o
+  /// link padrão da plataforma. Não substitui [montarUrlCatalogoPublico]
+  /// (URL de navegação configurada).
+  static String montarUrlCompartilhamento({
+    required String lojaId,
+    String? slug,
+    String? dominioVerificado,
+  }) {
+    final hosted = montarUrlCatalogoPublico(
+      lojaConfig: const {},
+      lojaId: lojaId,
+      slug: slug,
+    );
+    final host = (dominioVerificado ?? '').trim();
+    if (host.isEmpty) return hosted;
+    final pathId = (slug ?? '').trim().isNotEmpty ? slug!.trim() : lojaId.trim();
+    if (!isValidStoreIdForHostedCatalogPath(pathId)) return hosted;
+    return 'https://$host/loja/${Uri.encodeComponent(pathId)}';
+  }
+
+  /// [montarUrlCompartilhamento] lendo `config/config` e `catalog_domains`.
+  static Future<String> montarUrlCompartilhamentoAsync(
+    String lojaId, {
+    String? slug,
+  }) async {
+    final id = lojaId.trim();
+    if (id.isEmpty) {
+      return montarUrlCompartilhamento(lojaId: slug ?? '', slug: slug);
+    }
+    try {
+      final doc = await StoreConfigService.getConfigDoc(lojaId: id);
+      final merged = mergeStoreConfigForCatalogUrls(doc);
+      final host =
+          await verificarDominioCompartilhamento(merged, lojaId: id, slug: slug);
+      return montarUrlCompartilhamento(
+        lojaId: id,
+        slug: slug,
+        dominioVerificado: host,
+      );
+    } catch (_) {
+      return montarUrlCompartilhamento(lojaId: id, slug: slug);
     }
   }
 

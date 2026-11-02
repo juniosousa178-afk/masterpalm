@@ -7,6 +7,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import '../services/catalog_public_url_service.dart';
+import '../services/catalog_share_service.dart';
 import '../services/public_store_link_helper.dart';
 import '../services/store_resolver_facade.dart';
 
@@ -77,13 +78,15 @@ class _VendedorAguardeWidgetState extends State<VendedorAguardeWidget> {
         return;
       }
       final baseCatalog =
-          await CatalogPublicUrlService.montarUrlCatalogoPublicoAsync(
+          await CatalogPublicUrlService.montarUrlCompartilhamentoAsync(
         storeId,
         slug: lojaSlug != storeId ? lojaSlug : null,
       );
-      final link = CatalogPublicUrlService.withQueryParameters(baseCatalog, {
-        'ref': user.uid,
-      });
+      final link = CatalogShareService.withCatalogShareMarker(
+        CatalogPublicUrlService.withQueryParameters(baseCatalog, {
+          'ref': user.uid,
+        }),
+      );
 
       if (mounted) {
         setState(() => _linkCatalogo = link);

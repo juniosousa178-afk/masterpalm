@@ -105,6 +105,7 @@ import '../core/plan_access_resolver.dart';
 import '../widgets/plan_gated_screen.dart';
 import '../utils/store_screen_route_observer.dart';
 import '../services/catalog_public_url_service.dart';
+import '../services/catalog_share_service.dart';
 import '../services/public_store_link_helper.dart';
 import '../utils/home_store_context_helper.dart';
 // WebLandingPlanCard é declarado no final deste arquivo para evitar problemas de resolução de import.
@@ -154,6 +155,9 @@ class _HomeScreenState extends State<HomeScreen>
 
   /// URL pública do catálogo (domínio próprio ou hosted).
   String? _catalogOnlineUrl;
+
+  /// URL de partilha do catálogo (`/loja/**`, domínio próprio verificado ou hosted).
+  String? _catalogShareUrl;
   bool _carregando = true;
   bool _vendedorSemPermissao =
       false; // ✅ Vendedor sem nenhuma permissão liberada
@@ -330,8 +334,20 @@ class _HomeScreenState extends State<HomeScreen>
           );
         }
       }());
+      unawaited(() async {
+        try {
+          final url =
+              await CatalogPublicUrlService.montarUrlCompartilhamentoAsync(
+            lidForCatalogUrl,
+            slug: _lojaSlugPublico.isNotEmpty ? _lojaSlugPublico : null,
+          );
+          if (!mounted) return;
+          setState(() => _catalogShareUrl = url);
+        } catch (_) {}
+      }());
     } else {
       _catalogOnlineUrl = null;
+      _catalogShareUrl = null;
     }
 
     // Contas a receber: abrir box + varrer valores no isolate principal atrasa scroll/UI —
@@ -1718,7 +1734,12 @@ class _HomeScreenState extends State<HomeScreen>
                 icon: const Icon(Icons.copy, size: 18, color: Colors.grey),
                 tooltip: 'Copiar link do catálogo',
                 onPressed: () {
-                  Clipboard.setData(ClipboardData(text: catalogUrl));
+                  final shareUrl = CatalogShareService.withCatalogShareMarker(
+                    _catalogShareUrl ??
+                        buildPublicCatalogUrl(_lojaSlugPublico) ??
+                        catalogUrl,
+                  );
+                  Clipboard.setData(ClipboardData(text: shareUrl));
                   ScaffoldMessenger.of(context).showSnackBar(
                     const SnackBar(
                       content: Text('Link do catálogo copiado!'),

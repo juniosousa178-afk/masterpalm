@@ -41,6 +41,38 @@ class CatalogShareService {
     return newUri.toString();
   }
 
+  /// Marcador fixo dos links de partilha do catálogo (`s=1`): URL diferente das
+  /// partilhadas antes da prévia dinâmica, cuja prévia genérica o WhatsApp guarda
+  /// em cache. A Function `catalogSocialMeta` não o mantém no `og:url`.
+  static const String catalogShareMarkerKey = 's';
+  static const String catalogShareMarkerValue = '1';
+
+  /// [url] com `s=1`, preservando a query existente. Links de produto
+  /// (`prod`/`produto`) e URLs sem host ficam como estão.
+  static String withCatalogShareMarker(String url) {
+    final trimmed = url.trim();
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.host.isEmpty) return trimmed;
+    final params = uri.queryParametersAll;
+    if (params.containsKey('prod') || params.containsKey('produto')) {
+      return trimmed;
+    }
+    final current = params[catalogShareMarkerKey];
+    if (current != null) {
+      if (current.length == 1 && current.first == catalogShareMarkerValue) {
+        return trimmed;
+      }
+      return uri.replace(queryParameters: {
+        ...params,
+        catalogShareMarkerKey: catalogShareMarkerValue,
+      }).toString();
+    }
+    const marker = '$catalogShareMarkerKey=$catalogShareMarkerValue';
+    return uri
+        .replace(query: uri.query.isEmpty ? marker : '${uri.query}&$marker')
+        .toString();
+  }
+
   /// Monta mensagem pronta para compartilhar um produto no WhatsApp.
   /// [nome] obrigatório. [precoTexto] ex.: "R\$ 49,90" ou "R\$ 20,00 a R\$ 30,00".
   /// [descricaoCurta] opcional; se vazia, não inclui. [url] URL final (já com ref/indicacao se aplicável).

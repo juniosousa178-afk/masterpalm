@@ -349,7 +349,6 @@
   <meta charset="UTF-8">
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
-  <meta name="description" content="MasterPalm — plataforma para gestão de loja e catálogo online.">
   <meta name="version" content="1.0.79">
 
   <!-- Force cache refresh -->
@@ -367,10 +366,13 @@
   <link rel="icon" type="image/png" sizes="192x192" href="icons/Icon-192.png"/>
   <link rel="icon" type="image/png" href="icons/Icon-192.png"/>
 
-  <title>MasterPalm | Gestão e catálogo online para lojas</title>
   <link rel="manifest" href="manifest.json">
 
   <!-- SEO estático — host canônico do app Web: https://app.mastepalm.com.br (ver docs/DOMAIN_APP_WEB.md) -->
+  <!-- Em /loja/** a Function catalogSocialMeta troca só o bloco entre os marcadores (manter os dois, uma vez cada). -->
+  <!-- mp-social-meta:start -->
+  <title>MasterPalm | Gestão e catálogo online para lojas</title>
+  <meta name="description" content="MasterPalm — plataforma para gestão de loja e catálogo online.">
   <link rel="canonical" href="https://app.mastepalm.com.br/">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="pt_BR">
@@ -383,6 +385,7 @@
   <meta name="twitter:title" content="MasterPalm | Gestão e catálogo online para lojas">
   <meta name="twitter:description" content="MasterPalm — plataforma para gestão de loja e catálogo online.">
   <meta name="twitter:image" content="https://app.mastepalm.com.br/icons/Icon-512.png">
+  <!-- mp-social-meta:end -->
 
   <script type="application/ld+json">
   {
