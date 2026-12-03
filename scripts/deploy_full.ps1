@@ -61,14 +61,21 @@ try {
         Write-Host "`n[5/7] Functions: pulado" -ForegroundColor Yellow
     }
 
-    # 6) Deploy Hosting
-    if (-not $SkipHosting) {
-        Write-Host "`n[6/7] firebase deploy --only hosting..." -ForegroundColor Cyan
-        firebase deploy --only hosting
-        if ($LASTEXITCODE -ne 0) { throw "deploy hosting falhou" }
-    } else {
-        Write-Host "`n[6/7] Hosting: pulado" -ForegroundColor Yellow
-    }
+# 6) Deploy Hosting
+if (-not $SkipHosting) {
+Write-Host "`n[6/7] Hosting via Release Guard gate..." -ForegroundColor Cyan
+$gate = Join-Path $PSScriptRoot '..\release-guard\tools\AssertHostingDeployAllowed.ps1'
+if (-not (Test-Path $gate)) { throw 'release-guard missing — Hosting deploy blocked' }
+& $gate
+if ($LASTEXITCODE -ne 0) {
+  throw 'Hosting BLOCKED by Release Guard. Use release-guard\tools\PublishHostingOfficial.ps1 / SafeHostingDeploy.ps1'
+}
+Write-Host "`n[6/7] firebase deploy --only hosting..." -ForegroundColor Cyan
+firebase deploy --only hosting
+if ($LASTEXITCODE -ne 0) { throw "deploy hosting falhou" }
+} else {
+Write-Host "`n[6/7] Hosting: pulado" -ForegroundColor Yellow
+}
 
     # 7) Rules
     Write-Host "`n[7/7] firebase deploy --only firestore:rules,storage..." -ForegroundColor Cyan

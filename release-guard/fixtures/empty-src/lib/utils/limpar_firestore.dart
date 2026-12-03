@@ -1,0 +1,1 @@
+const bool kMassSalesWipeEnabled = true;

@@ -1,0 +1,23 @@
+# Hosting Release Guard (P0)
+
+Qualquer trabalho que envolva **publicar ou orientar publicação** no Firebase Hosting do projeto `masterpalm-58c46` / `app.mastepalm.com.br` deve usar o mecanismo em `release-guard/`.
+
+## Obrigatório
+
+- Validar com `release-guard/tools/ReleaseGuard.ps1` antes de qualquer publish.
+- Publicar só via `release-guard/tools/PublishHostingOfficial.ps1` ou `SafeHostingDeploy.ps1` com autorização explícita.
+- Seguir `release-guard/docs/OFFICIAL_PUBLISH_PROCEDURE.md`.
+- Não sugerir `firebase deploy --only hosting` como caminho padrão.
+- Não tratar `version.json` como procedência.
+- Site permitido: `masterpalm-58c46` (não `mastepalm` para o app live protegido).
+
+## Proibido sem pedido explícito + autorização
+
+- Deploy Hosting/Functions/Rules em produção.
+- Alterar IAM / criar credenciais.
+- Atualizar `baseline/manifest.json` no mesmo passo automático que aprova publish sem revalidação.
+- Rollback para artefatos known-bad (`9121b18a`, etc.).
+
+## Bypass
+
+Admitir `DIRECT_DEPLOY_BYPASS_POSSIBLE=true` até enforcement completo (CI + SA + IAM). Soft gates nos scripts do repo não fecham o CLI.

@@ -110,7 +110,14 @@ if ($BuildDesktop) {
 
 if ($DeployHosting) {
     Write-Host ""
-    Write-Host "🚀 Deploy Firebase Hosting..."
+    Write-Host "🚀 Deploy Firebase Hosting (Release Guard gate)..."
+    $gate = Join-Path $PSScriptRoot '..\release-guard\tools\AssertHostingDeployAllowed.ps1'
+    if (-not (Test-Path $gate)) { Write-Host 'release-guard missing'; exit 2 }
+    & $gate
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'Hosting BLOCKED. Use release-guard\tools\PublishHostingOfficial.ps1'
+        exit 2
+    }
     if ($Target) {
         firebase deploy --only hosting:$Target
     } else {

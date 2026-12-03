@@ -1,0 +1,139 @@
+# Active GitHub Actions workflow path for MasterPalm Release Guard.
+# Fail-closed. Never deploys Hosting/Functions/Rules. No production secrets required for PR gate.
+name: release-guard
+
+on:
+  pull_request:
+    paths:
+      - 'release-guard/**'
+      - 'lib/catalog/checkout_attempt_session.dart'
+      - 'lib/utils/limpar_firestore.dart'
+      - 'scripts/deploy*.ps1'
+      - 'scripts/atualizar-tudo.ps1'
+      - 'scripts/build-e-deploy-tudo.ps1'
+      - 'deploy-tudo.ps1'
+      - '.github/workflows/release-guard.yml'
+  push:
+    branches:
+      - 'release/**'
+      - 'chore/release-guard**'
+      - 'main'
+      - 'master'
+    paths:
+      - 'release-guard/**'
+      - 'lib/catalog/**'
+      - 'lib/utils/limpar_firestore.dart'
+      - '.github/workflows/release-guard.yml'
+  workflow_dispatch:
+    inputs:
+      require_production_evidence:
+        description: 'Fail closed unless MASTERPALM_GUARD_* production evidence is provided'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      good_artifact_path:
+        description: 'Optional workspace-relative path to immutable web-release (set via prior artifact download step locally; leave empty on PR)'
+        required: false
+        default: ''
+
+concurrency:
+  group: release-guard-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  release-guard-gate:
+    name: Release Guard CI gate (fail-closed)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Structural CI gate (in-repo fixtures only)
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          # Clear any leaked local Windows paths — runners must not depend on them
+          Remove-Item Env:MASTERPALM_GUARD_GOOD_ARTIFACT -ErrorAction SilentlyContinue
+          Remove-Item Env:MASTERPALM_GUARD_BAD_ARTIFACT -ErrorAction SilentlyContinue
+          Remove-Item Env:MASTERPALM_GUARD_GOOD_SOURCE -ErrorAction SilentlyContinue
+          & .\release-guard\tools\RunCiGate.ps1 -SkipFlutterCriticalTests
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "CI_GATE_FAIL_CLOSED exit=$LASTEXITCODE"
+            exit $LASTEXITCODE
+          }
+
+      - name: Production evidence resolution (fail-closed when required)
+        if: github.event_name == 'workflow_dispatch' && inputs.require_production_evidence == 'true'
+        shell: pwsh
+        env:
+          INPUT_GOOD_ARTIFACT: ${{ inputs.good_artifact_path }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $good = $env:INPUT_GOOD_ARTIFACT
+          if ([string]::IsNullOrWhiteSpace($good) -or -not (Test-Path (Join-Path $good 'main.dart.js'))) {
+            Write-Error 'CI_RESULT=BLOCKED reason=MASTERPALM_GUARD_GOOD_ARTIFACT_MISSING'
+            Write-Error 'Provide an immutable web-release directory (downloaded as a trusted Actions artifact in a prior authorized step). Do not embed production credentials.'
+            exit 2
+          }
+          $env:MASTERPALM_GUARD_GOOD_ARTIFACT = (Resolve-Path $good).Path
+          $env:MASTERPALM_GUARD_GOOD_SOURCE = (Resolve-Path '.').Path
+          & .\release-guard\tools\RunCiGate.ps1 -RequireProductionEvidence -FullParityIfAvailable
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "CI_RESULT=BLOCKED full_parity_failed exit=$LASTEXITCODE"
+            exit $LASTEXITCODE
+          }
+
+      - name: Public live baseline probe (no secrets)
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://app.mastepalm.com.br/main.dart.js'
+          $tmp = Join-Path $env:RUNNER_TEMP 'live-main.dart.js'
+          Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
+          $sha = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
+          $manifest = Get-Content .\release-guard\baseline\manifest.json -Raw | ConvertFrom-Json
+          $expected = [string]$manifest.protectedBaseline.mainDartJsSha256
+          Write-Host "LIVE_SHA=$sha"
+          Write-Host "EXPECTED_BASELINE=$expected"
+          if ($expected -and ($sha -ne $expected.ToLower())) {
+            Write-Host 'BASELINE_DRIFT_DETECTED=true'
+            # Informational on PR; production evidence job already fail-closes via ReleaseGuard
+          } else {
+            Write-Host 'LIVE_BASELINE_MATCH=true'
+          }
+
+      - name: Upload gate evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-guard-ci-evidence
+          path: release-guard/evidence/ci-gate/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Reserved environment for future human-approved publish orchestration.
+  # This job MUST NOT deploy. Commit/CI green never implies publish approval.
+  publish-hosting-manual-placeholder:
+    name: Hosting publish gate (manual environment only)
+    if: github.event_name == 'workflow_dispatch'
+    needs: release-guard-gate
+    runs-on: windows-latest
+    environment: production-hosting
+    steps:
+      - name: Refuse automatic publish
+        shell: pwsh
+        run: |
+          Write-Host 'MANUAL_APPROVAL_REQUIRED=true'
+          Write-Host 'DEPLOY_EXECUTED=false'
+          Write-Host 'Use PublishHostingOfficial.ps1 with explicit authorization token outside auto CI.'
+          exit 0
