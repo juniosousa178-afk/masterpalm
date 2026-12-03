@@ -1,5 +1,6 @@
-# Active GitHub Actions workflow path for MasterPalm Release Guard.
-# Fail-closed. Never deploys Hosting/Functions/Rules. No production secrets required for PR gate.
+# MasterPalm Release Guard — separated evidence gates.
+# Structural SUCCESS must NEVER be interpreted as production release approval.
+# Never deploys Hosting/Functions/Rules. No production secrets on pull_request.
 name: release-guard
 
 on:
@@ -26,18 +27,22 @@ on:
       - '.github/workflows/release-guard.yml'
   workflow_dispatch:
     inputs:
-      require_production_evidence:
-        description: 'Fail closed unless MASTERPALM_GUARD_* production evidence is provided'
-        required: true
-        default: 'true'
-        type: choice
-        options:
-          - 'true'
-          - 'false'
       good_artifact_path:
-        description: 'Optional workspace-relative path to immutable web-release (set via prior artifact download step locally; leave empty on PR)'
+        description: 'Workspace-relative immutable web-release path (real artifact only; fixtures rejected)'
         required: false
         default: ''
+      good_source_path:
+        description: 'Flutter source tree for critical checkout tests (empty = repo root)'
+        required: false
+        default: ''
+      explicit_operator_authorization:
+        description: 'Operator asserts EXPLICIT authorization for release readiness evaluation (not a deploy)'
+        required: true
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 concurrency:
   group: release-guard-${{ github.ref }}
@@ -47,86 +52,191 @@ permissions:
   contents: read
 
 jobs:
-  release-guard-gate:
-    name: Release Guard CI gate (fail-closed)
+  structural-guard-validation:
+    name: STRUCTURAL_GUARD_VALIDATION
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
+    outputs:
+      result: ${{ steps.structural.outputs.result }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Structural CI gate (in-repo fixtures only)
+      - uses: actions/checkout@v4
+      - name: Structural fixtures gate
+        id: structural
         shell: pwsh
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
-          # Clear any leaked local Windows paths — runners must not depend on them
           Remove-Item Env:MASTERPALM_GUARD_GOOD_ARTIFACT -ErrorAction SilentlyContinue
           Remove-Item Env:MASTERPALM_GUARD_BAD_ARTIFACT -ErrorAction SilentlyContinue
           Remove-Item Env:MASTERPALM_GUARD_GOOD_SOURCE -ErrorAction SilentlyContinue
-          & .\release-guard\tools\RunCiGate.ps1 -SkipFlutterCriticalTests
+          & .\release-guard\tools\RunCiGate.ps1
           if ($LASTEXITCODE -ne 0) {
-            Write-Error "CI_GATE_FAIL_CLOSED exit=$LASTEXITCODE"
+            echo "result=BLOCKED" >> $env:GITHUB_OUTPUT
             exit $LASTEXITCODE
           }
-
-      - name: Production evidence resolution (fail-closed when required)
-        if: github.event_name == 'workflow_dispatch' && inputs.require_production_evidence == 'true'
-        shell: pwsh
-        env:
-          INPUT_GOOD_ARTIFACT: ${{ inputs.good_artifact_path }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $good = $env:INPUT_GOOD_ARTIFACT
-          if ([string]::IsNullOrWhiteSpace($good) -or -not (Test-Path (Join-Path $good 'main.dart.js'))) {
-            Write-Error 'CI_RESULT=BLOCKED reason=MASTERPALM_GUARD_GOOD_ARTIFACT_MISSING'
-            Write-Error 'Provide an immutable web-release directory (downloaded as a trusted Actions artifact in a prior authorized step). Do not embed production credentials.'
-            exit 2
-          }
-          $env:MASTERPALM_GUARD_GOOD_ARTIFACT = (Resolve-Path $good).Path
-          $env:MASTERPALM_GUARD_GOOD_SOURCE = (Resolve-Path '.').Path
-          & .\release-guard\tools\RunCiGate.ps1 -RequireProductionEvidence -FullParityIfAvailable
-          if ($LASTEXITCODE -ne 0) {
-            Write-Error "CI_RESULT=BLOCKED full_parity_failed exit=$LASTEXITCODE"
-            exit $LASTEXITCODE
-          }
-
-      - name: Public live baseline probe (no secrets)
-        shell: pwsh
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $url = 'https://app.mastepalm.com.br/main.dart.js'
-          $tmp = Join-Path $env:RUNNER_TEMP 'live-main.dart.js'
-          Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
-          $sha = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
-          $manifest = Get-Content .\release-guard\baseline\manifest.json -Raw | ConvertFrom-Json
-          $expected = [string]$manifest.protectedBaseline.mainDartJsSha256
-          Write-Host "LIVE_SHA=$sha"
-          Write-Host "EXPECTED_BASELINE=$expected"
-          if ($expected -and ($sha -ne $expected.ToLower())) {
-            Write-Host 'BASELINE_DRIFT_DETECTED=true'
-            # Informational on PR; production evidence job already fail-closes via ReleaseGuard
-          } else {
-            Write-Host 'LIVE_BASELINE_MATCH=true'
-          }
-
-      - name: Upload gate evidence
+          Write-Host 'STRUCTURAL_GUARD_VALIDATION=PASS'
+          Write-Host 'PRODUCTION_RELEASE_APPROVED=false'
+          echo "result=PASS" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: release-guard-ci-evidence
+          name: structural-guard-evidence
           path: release-guard/evidence/ci-gate/
           if-no-files-found: warn
           retention-days: 14
 
-  # Reserved environment for future human-approved publish orchestration.
-  # This job MUST NOT deploy. Commit/CI green never implies publish approval.
+  flutter-checkout-regression:
+    name: FLUTTER_CHECKOUT_REGRESSION
+    needs: structural-guard-validation
+    runs-on: windows-latest
+    timeout-minutes: 45
+    # On PR/push: record BLOCKED if Flutter env missing (not PASS). continue-on-error keeps tooling mergeable;
+    # release authorization job still treats non-PASS as blocking release.
+    continue-on-error: ${{ github.event_name != 'workflow_dispatch' }}
+    outputs:
+      result: ${{ steps.flutter.outputs.result }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Flutter checkout / mass-wipe gate
+        id: flutter
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $src = '${{ github.event.inputs.good_source_path }}'
+          if ([string]::IsNullOrWhiteSpace($src)) { $src = (Resolve-Path '.').Path }
+          & .\release-guard\tools\RunFlutterCheckoutGate.ps1 -SourceDir $src
+          if ($LASTEXITCODE -ne 0) {
+            echo "result=BLOCKED" >> $env:GITHUB_OUTPUT
+            Write-Host 'FLUTTER_CHECKOUT_REGRESSION=BLOCKED'
+            Write-Host 'SKIPPED_OR_MISSING_CANNOT_APPROVE_RELEASE=true'
+            exit 2
+          }
+          echo "result=PASS" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: flutter-checkout-evidence
+          path: release-guard/evidence/flutter-gate/
+          if-no-files-found: warn
+          retention-days: 14
+
+  production-artifact-validation:
+    name: PRODUCTION_ARTIFACT_VALIDATION
+    needs: structural-guard-validation
+    runs-on: windows-latest
+    timeout-minutes: 45
+    continue-on-error: ${{ github.event_name != 'workflow_dispatch' }}
+    outputs:
+      result: ${{ steps.prod.outputs.result }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Real artifact gate (fixtures rejected)
+        id: prod
+        shell: pwsh
+        env:
+          INPUT_ARTIFACT: ${{ github.event.inputs.good_artifact_path }}
+          INPUT_SOURCE: ${{ github.event.inputs.good_source_path }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_ARTIFACT)) {
+            $env:MASTERPALM_GUARD_GOOD_ARTIFACT = Join-Path (Resolve-Path '.').Path $env:INPUT_ARTIFACT
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_SOURCE)) {
+            $env:MASTERPALM_GUARD_GOOD_SOURCE = Join-Path (Resolve-Path '.').Path $env:INPUT_SOURCE
+          }
+          & .\release-guard\tools\RunProductionArtifactGate.ps1 -RequireLiveBaseline
+          if ($LASTEXITCODE -ne 0) {
+            echo "result=BLOCKED" >> $env:GITHUB_OUTPUT
+            Write-Host 'PRODUCTION_ARTIFACT_VALIDATION=BLOCKED'
+            Write-Host 'FIXTURES_CANNOT_APPROVE_RELEASE=true'
+            exit 2
+          }
+          echo "result=PASS" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: production-artifact-evidence
+          path: release-guard/evidence/production-artifact-gate/
+          if-no-files-found: warn
+          retention-days: 14
+
+  hosting-deploy-authorization:
+    name: HOSTING_DEPLOY_AUTHORIZATION
+    needs:
+      - structural-guard-validation
+      - flutter-checkout-regression
+      - production-artifact-validation
+    runs-on: windows-latest
+    timeout-minutes: 20
+    # Always evaluate; never deploy. Fail closed for release readiness.
+    steps:
+      - uses: actions/checkout@v4
+      - name: Public live baseline (no secrets)
+        id: live
+        shell: pwsh
+        run: |
+          $url = 'https://app.mastepalm.com.br/main.dart.js'
+          $tmp = Join-Path $env:RUNNER_TEMP 'live-main.dart.js'
+          Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
+          $sha = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
+          echo "sha=$sha" >> $env:GITHUB_OUTPUT
+          Write-Host "LIVE_SHA=$sha"
+      - name: Evaluate release authorization (no deploy)
+        shell: pwsh
+        env:
+          STRUCTURAL: ${{ needs.structural-guard-validation.outputs.result }}
+          FLUTTER: ${{ needs.flutter-checkout-regression.outputs.result }}
+          PROD: ${{ needs.production-artifact-validation.outputs.result }}
+          LIVE_SHA: ${{ steps.live.outputs.sha }}
+          EXPLICIT: ${{ github.event.inputs.explicit_operator_authorization }}
+          ARTIFACT_INPUT: ${{ github.event.inputs.good_artifact_path }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          # Missing job outputs (continue-on-error failures) => BLOCKED, never PASS
+          $st = if ($env:STRUCTURAL) { $env:STRUCTURAL } else { 'BLOCKED' }
+          $fl = if ($env:FLUTTER) { $env:FLUTTER } else { 'BLOCKED' }
+          $pr = if ($env:PROD) { $env:PROD } else { 'BLOCKED' }
+          $auth = ($env:EXPLICIT -eq 'true')
+          $art = $env:ARTIFACT_INPUT
+          $args = @{
+            StructuralResult = $st
+            FlutterCheckoutResult = $fl
+            ProductionArtifactResult = $pr
+            LiveMainSha256 = $env:LIVE_SHA
+            ProjectId = 'masterpalm-58c46'
+            HostingSite = 'masterpalm-58c46'
+          }
+          if ($art) { $args.ArtifactDir = $art }
+          if ($auth) { $args.ExplicitOperatorAuthorization = $true }
+          & .\release-guard\tools\EvaluateReleaseAuthorization.ps1 @args
+          $code = $LASTEXITCODE
+          Write-Host 'DEPLOY_EXECUTED=false'
+          Write-Host 'NO_AUTOMATIC_DEPLOY=true'
+          if ($code -ne 0) {
+            Write-Host 'HOSTING_DEPLOY_AUTHORIZATION=BLOCKED'
+            # On PR/push: do not fail the whole workflow solely on release auth (structural already gated).
+            # On workflow_dispatch: fail closed so SUCCESS cannot mean release ready without evidence.
+            if ('${{ github.event_name }}' -eq 'workflow_dispatch') { exit 2 }
+            exit 0
+          }
+          Write-Host 'HOSTING_DEPLOY_AUTHORIZATION=READY_FOR_AUTHORIZATION'
+          Write-Host 'NOTE: READY_FOR_AUTHORIZATION is not a deploy; PublishHostingOfficial still required.'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-authorization-evidence
+          path: release-guard/evidence/release-auth/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Manual environment placeholder — NEVER publishes Firebase Hosting.
   publish-hosting-manual-placeholder:
-    name: Hosting publish gate (manual environment only)
+    name: Hosting publish placeholder (no deploy)
     if: github.event_name == 'workflow_dispatch'
-    needs: release-guard-gate
+    needs: hosting-deploy-authorization
     runs-on: windows-latest
     environment: production-hosting
     steps:
@@ -135,5 +245,5 @@ jobs:
         run: |
           Write-Host 'MANUAL_APPROVAL_REQUIRED=true'
           Write-Host 'DEPLOY_EXECUTED=false'
-          Write-Host 'Use PublishHostingOfficial.ps1 with explicit authorization token outside auto CI.'
+          Write-Host 'Use PublishHostingOfficial.ps1 with explicit task token outside auto CI.'
           exit 0

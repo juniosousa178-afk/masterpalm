@@ -1,17 +1,18 @@
 ﻿<#
 .SYNOPSIS
-  Fail-closed CI gate for MasterPalm Release Guard.
+  STRUCTURAL_GUARD_VALIDATION only (fixtures allowed).
 
 .DESCRIPTION
-  Always exits non-zero unless every required assertion passes.
-  Uses slim fixtures under release-guard/fixtures/ci by default.
-  Optional FULL mode uses env MASTERPALM_GUARD_GOOD_ARTIFACT / BAD_ARTIFACT / GOOD_SOURCE
-  for production-parity validation (self-hosted or provisioned artifacts).
+  Fail-closed structural/negative tests using release-guard/fixtures/ci.
+  PASS here NEVER means PRODUCTION_RELEASE_APPROVED or HOSTING_DEPLOY_AUTHORIZATION.
+  Real artifact / Flutter / deploy auth are separate tools:
+    RunProductionArtifactGate.ps1, RunFlutterCheckoutGate.ps1, EvaluateReleaseAuthorization.ps1
 
   Does NOT deploy. Does NOT print secrets.
 #>
 [CmdletBinding()]
 param(
+  # Deprecated switches retained for callers; ignored for release approval semantics.
   [switch]$FullParityIfAvailable,
   [switch]$RequireProductionEvidence,
   [switch]$SkipFlutterCriticalTests
@@ -116,79 +117,37 @@ Write-Host '==== CI GATE: structural positive (slim) ===='
   -SkipLiveBaselineCheck -SkipFlutterTests -EvidenceDir $evidence
 Assert-Exit 'slim_good_pass' ([int]$LASTEXITCODE) 0
 
-# Production evidence / full parity
-$goodArt = $env:MASTERPALM_GUARD_GOOD_ARTIFACT
-$badArt = $env:MASTERPALM_GUARD_BAD_ARTIFACT
-$goodSource = $env:MASTERPALM_GUARD_GOOD_SOURCE
-$hasGood = $goodArt -and (Test-Path (Join-Path $goodArt 'main.dart.js'))
-
-if ($RequireProductionEvidence.IsPresent -and -not $hasGood) {
-  Write-Host 'CI_RESULT=BLOCKED reason=MASTERPALM_GUARD_GOOD_ARTIFACT_MISSING'
-  Assert-Exit 'ci_artifacts_absent_blocked' 2 2
-  # Production evidence required but missing: fail-closed process exit
-  Write-Host 'RELEASE_GUARD=BLOCKED'
-  Write-Host 'CI_GATE=FAIL_CLOSED — production evidence missing'
-  $summaryMissing = @{
-    result = 'BLOCKED'
-    reason = 'MASTERPALM_GUARD_GOOD_ARTIFACT_MISSING'
-    passed = @($passed)
-    failed = @('production_evidence_required')
-    finishedAtUtc = (Get-Date).ToUniversalTime().ToString('o')
-    deployAllowed = $false
-  }
-  $utf8m = New-Object Text.UTF8Encoding $false
-  [IO.File]::WriteAllText((Join-Path $evidence 'ci_gate_summary.json'), ($summaryMissing | ConvertTo-Json -Depth 5), $utf8m)
-  exit 2
-} elseif ($FullParityIfAvailable.IsPresent -or ($RequireProductionEvidence.IsPresent -and $hasGood)) {
-  if (-not $hasGood) {
-    Write-Host 'CI_RESULT=BLOCKED reason=MASTERPALM_GUARD_GOOD_ARTIFACT_MISSING'
-    Assert-Exit 'ci_artifacts_absent_blocked' 2 2
-    Write-Host 'RELEASE_GUARD=BLOCKED'
-    exit 2
-  } else {
-    Write-Host '==== CI GATE: full parity artifacts ===='
-    $prodMain = '36a3d997dcaf072881de38731d37db7f5a751e124f995a55c2d8e6833a022ea0'
-    $staging = Join-Path $root 'templates\staging-hosting-only\firebase.json'
-    & $guard -ArtifactDir $goodArt -SourceDir $(if ($goodSource) { $goodSource } else { '' }) `
-      -ManifestPath $manifest -FirebaseJsonPath $staging -ApprovedMainSha256 $prodMain `
-      -EnforceImmutableTree -SkipFlutterTests:$SkipFlutterCriticalTests -EvidenceDir $evidence
-    Assert-Exit 'full_good_artifact_pass' ([int]$LASTEXITCODE) 0
-
-    if ($badArt -and (Test-Path (Join-Path $badArt 'main.dart.js'))) {
-      & $guard -ArtifactDir $badArt -SourceDir '' -ManifestPath $manifest `
-        -ApprovedMainSha256 $prodMain -SkipLiveBaselineCheck -SkipFlutterTests -EvidenceDir $evidence
-      Assert-Exit 'full_bad_artifact_blocked' ([int]$LASTEXITCODE) 2
-    }
-
-    if (-not $SkipFlutterCriticalTests -and $goodSource -and (Test-Path $goodSource)) {
-      & $guard -ArtifactDir $goodArt -SourceDir $goodSource -ManifestPath $manifest `
-        -FirebaseJsonPath $staging -ApprovedMainSha256 $prodMain `
-        -SkipLiveBaselineCheck -EvidenceDir $evidence
-      Assert-Exit 'flutter_critical_tests_pass' ([int]$LASTEXITCODE) 0
-    }
-  }
-} else {
-  Write-Host 'CI_INFO full_parity_skipped (structural gate only; production evidence not required this run)'
+if ($RequireProductionEvidence.IsPresent -or $FullParityIfAvailable.IsPresent) {
+  Write-Host 'CI_INFO production/full-parity moved to RunProductionArtifactGate.ps1 + EvaluateReleaseAuthorization.ps1'
+  Write-Host 'PRODUCTION_RELEASE_APPROVED=false'
 }
 
 Write-Host '==== CI GATE SUMMARY ===='
 Write-Host ("PASSED=" + ($passed -join ','))
 Write-Host ("FAILED=" + ($failed -join ','))
+$structuralPass = ($failed.Count -eq 0)
 $summary = @{
-  result = $(if ($failed.Count -eq 0) { 'PASS' } else { 'BLOCKED' })
+  result = $(if ($structuralPass) { 'PASS' } else { 'BLOCKED' })
+  gate = 'STRUCTURAL_GUARD_VALIDATION'
   passed = @($passed)
   failed = @($failed)
   finishedAtUtc = (Get-Date).ToUniversalTime().ToString('o')
   deployAllowed = $false
+  productionReleaseApproved = $false
+  fixturesCannotApproveRelease = $true
+  note = 'Structural PASS uses fixtures only and MUST NOT be read as release approval.'
 }
 $utf8 = New-Object Text.UTF8Encoding $false
 [IO.File]::WriteAllText((Join-Path $evidence 'ci_gate_summary.json'), ($summary | ConvertTo-Json -Depth 5), $utf8)
 
-if ($failed.Count -gt 0) {
-  Write-Host 'RELEASE_GUARD=BLOCKED'
-  Write-Host 'CI_GATE=FAIL_CLOSED — deploy must not proceed'
+if (-not $structuralPass) {
+  Write-Host 'STRUCTURAL_GUARD_VALIDATION=BLOCKED'
+  Write-Host 'PRODUCTION_RELEASE_APPROVED=false'
+  Write-Host 'CI_GATE=FAIL_CLOSED'
   exit 2
 }
-Write-Host 'RELEASE_GUARD=PASS'
-Write-Host 'CI_GATE=PASS'
+Write-Host 'STRUCTURAL_GUARD_VALIDATION=PASS'
+Write-Host 'PRODUCTION_RELEASE_APPROVED=false'
+Write-Host 'RELEASE_APPROVAL=BLOCKED reason=STRUCTURAL_ONLY_FIXTURES_NOT_PRODUCTION_EVIDENCE'
+Write-Host 'CI_GATE=STRUCTURAL_PASS'
 exit 0
