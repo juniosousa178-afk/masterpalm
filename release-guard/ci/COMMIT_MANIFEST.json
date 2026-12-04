@@ -1,0 +1,27 @@
+{
+  "task": "MASTERPALM_P0_RELEASE_GUARD_ISOLATED_GIT_WORKTREE_INTEGRATION",
+  "proposedCommitMessage": "chore(release-guard): add Hosting Release Guard tooling, soft gates, and CI workflow",
+  "worktreePath": "C:\\Users\\Pichau\\masterpalm-worktrees\\release-guard-p0-isolated",
+  "targetBranch": "chore/release-guard-p0-isolated",
+  "baseCommit": "e92edd49bbed5e1f612b86bcca508048f7e33ecb",
+  "baseRemoteRef": "origin/release/consignment-hosting-restore-consolidated",
+  "note": "DO NOT commit/push in this task. Authorize later from this isolated worktree only.",
+  "include": [
+    "release-guard/",
+    ".github/workflows/release-guard.yml",
+    ".cursor/rules/release-guard-hosting.mdc",
+    "deploy-tudo.ps1",
+    "scripts/deploy_full.ps1",
+    "scripts/deploy-completo.ps1",
+    "scripts/build-e-deploy-tudo.ps1",
+    "scripts/atualizar-tudo.ps1",
+    "scripts/pre_deploy_web_check.ps1"
+  ],
+  "exclude": [
+    "release-guard/evidence/**",
+    "release-guard/fixtures/mutated-artifact/**",
+    "**/.env",
+    "**/serviceAccount*.json",
+    "**/firebase-adminsdk*.json"
+  ]
+}

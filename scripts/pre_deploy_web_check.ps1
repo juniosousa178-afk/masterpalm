@@ -240,5 +240,6 @@ if (Test-Path -LiteralPath $fbSrc) {
 }
 
 Write-Host ""
-Write-Host "Proximo passo manual: firebase deploy --only hosting:masterpalm-58c46"
-Write-Host 'Pos-deploy: validar URLs (checklist pos-deploy no relatorio WEB-CACHE).'
+Write-Host "Proximo passo oficial: release-guard\tools\PublishHostingOfficial.ps1 -ArtifactDir <web-release>"
+Write-Host "NAO usar firebase deploy --only hosting sem Release Guard PASS + autorizacao explicita."
+Write-Host 'Pos-deploy: release-guard\docs\POST_DEPLOY_MONITORING.md'

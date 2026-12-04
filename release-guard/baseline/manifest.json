@@ -1,0 +1,40 @@
+{
+  "task": "MASTERPALM_P0_CHECKOUT_REGRESSION_PREVENTION_AND_RELEASE_GUARD",
+  "projectId": "masterpalm-58c46",
+  "hostingSiteId": "masterpalm-58c46",
+  "domain": "app.mastepalm.com.br",
+  "protectedBaseline": {
+    "mainDartJsSha256": "36a3d997dcaf072881de38731d37db7f5a751e124f995a55c2d8e6833a022ea0",
+    "hostingArtifactSha256": "02021e3bd0bc771d674df44d00eddd8a6dc3f2136dd2c494b6abcf2c880e1220",
+    "artifactPath": "C:\\Users\\Pichau\\AppData\\Local\\Temp\\mp-p0-checkout-emergency-20261203\\artifact\\web-release",
+    "sourceTree": "C:\\Users\\Pichau\\AppData\\Local\\Temp\\mp-p0-checkout-emergency-20261203\\isolated-tree\\live-infinitepay-patch",
+    "patchFile": "lib/catalog/checkout_attempt_session.dart",
+    "attemptIdBound": "0x7fffffff",
+    "toolchain": "Flutter 3.41.2",
+    "buildFlags": ["--release", "--no-tree-shake-icons"],
+    "recordedAtUtc": "2026-12-03T16:25:42Z",
+    "notes": "Emergency checkout RangeError fix; InfinitePay UI preserved; payments disabled; mass-wipe blocked"
+  },
+  "knownBadArtifacts": [
+    {
+      "mainDartJsSha256": "9121b18aea10e0caea61581ce25c5a7dd2a43ae34b23334e81e91c5bd17675b9",
+      "reason": "InfinitePay UI hosting candidate with dart2js nextInt(1<<32)->mC(0) RangeError",
+      "artifactPath": "C:\\Users\\Pichau\\AppData\\Local\\Temp\\mp-blima-forensics-20261202\\recovery-prep\\final-gate\\p0-infinitepay-ui-rebase\\artifact\\web-release"
+    }
+  ],
+  "forbiddenSourcePatterns": [
+    "nextInt(1 << 32)",
+    "nextInt(1<<32)"
+  ],
+  "requiredSourcePatterns": [
+    "_kAttemptRandExclusive",
+    "0x7fffffff",
+    "kMassSalesWipeEnabled = false"
+  ],
+  "requiredJsBehaviors": {
+    "attemptIdPrefix": "att_",
+    "attemptIdNextIntBoundMustBePositive": true,
+    "forbiddenExecutableBound": 0
+  },
+  "versionJsonNotProvenance": true
+}

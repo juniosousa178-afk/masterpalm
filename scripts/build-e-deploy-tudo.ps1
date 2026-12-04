@@ -1,4 +1,4 @@
-# MasterPalm - Build e deploy de todas as plataformas
+﻿# MasterPalm - Build e deploy de todas as plataformas
 # Uso: .\scripts\build-e-deploy-tudo.ps1
 #      .\scripts\build-e-deploy-tudo.ps1 -ApenasSetup
 #      .\scripts\build-e-deploy-tudo.ps1 -SemDeploy | -SemWeb | -SemApk
@@ -90,10 +90,16 @@ if (Test-Path $apkPath) {
 
 # 6 - Deploy Firebase
 if (-not $SemDeploy) {
-    Write-Host "`n==> 6/6 Deploy Firebase (rules + functions + hosting)" -ForegroundColor Cyan
-    firebase deploy
-    if ($LASTEXITCODE -ne 0) { throw "firebase deploy falhou" }
-    Write-Host "OK: Deploy concluido" -ForegroundColor Green
+Write-Host "`n==> 6/6 Deploy Firebase (rules + functions + hosting) — Hosting gated" -ForegroundColor Cyan
+$gate = Join-Path $PSScriptRoot '..\release-guard\tools\AssertHostingDeployAllowed.ps1'
+if (-not (Test-Path $gate)) { throw 'release-guard missing — Hosting deploy blocked' }
+& $gate
+if ($LASTEXITCODE -ne 0) {
+  throw 'Hosting BLOCKED by Release Guard. Prefer: release-guard\tools\PublishHostingOfficial.ps1 for Hosting; deploy rules/functions separately if authorized.'
+}
+firebase deploy
+if ($LASTEXITCODE -ne 0) { throw "firebase deploy falhou" }
+Write-Host "OK: Deploy concluido" -ForegroundColor Green
 }
 if ($SemDeploy) { Write-Host "AVISO: Deploy nao executado (-SemDeploy). Rode firebase deploy manualmente." -ForegroundColor Yellow }
 

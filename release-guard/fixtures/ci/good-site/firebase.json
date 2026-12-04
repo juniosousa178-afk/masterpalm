@@ -1,0 +1,8 @@
+{
+  "hosting": [
+    {
+      "target": "masterpalm-58c46",
+      "public": "public"
+    }
+  ]
+}

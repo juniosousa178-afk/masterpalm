@@ -185,13 +185,19 @@ Write-Host ""
 # 9. Deploy Firebase (Hosting = app web + APK; rules; functions)
 # -----------------------------------------------------------------------------
 if (-not $SemDeploy) {
-    Write-Host "[9/9] Deploy Firebase (hosting + rules + functions)..." -ForegroundColor Yellow
+    Write-Host "[9/9] Deploy Firebase (hosting + rules + storage) — Hosting gated..." -ForegroundColor Yellow
+    $gate = Join-Path $PSScriptRoot '..\release-guard\tools\AssertHostingDeployAllowed.ps1'
+    if (-not (Test-Path $gate)) { throw 'release-guard missing — Hosting deploy blocked' }
+    & $gate
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Hosting BLOCKED by Release Guard. Use release-guard\tools\PublishHostingOfficial.ps1'
+    }
     # Sem functions evita verificação Extensions (403). Para incluir functions: firebase deploy --only "functions"
     firebase deploy --only "hosting,firestore,storage"
     if ($LASTEXITCODE -ne 0) { throw "firebase deploy falhou" }
     Write-Host "  OK: App web e APK disponiveis no Firebase Hosting" -ForegroundColor Green
 } else {
-    Write-Host "[9/9] Deploy Firebase (pulado; -SemDeploy). Rode manualmente: firebase deploy" -ForegroundColor Gray
+    Write-Host "[9/9] Deploy Firebase (pulado; -SemDeploy). Hosting oficial: release-guard\tools\PublishHostingOfficial.ps1" -ForegroundColor Gray
 }
 
 Write-Host ""

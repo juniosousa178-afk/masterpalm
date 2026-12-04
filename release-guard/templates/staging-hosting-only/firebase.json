@@ -1,0 +1,172 @@
+{
+  "hosting": [
+    {
+      "target": "masterpalm-58c46",
+      "public": "public",
+      "ignore": [
+        "firebase.json",
+        "**/.*",
+        "**/node_modules/**",
+        "**/*.map"
+      ],
+      "headers": [
+        {
+          "source": "/index.html",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+            { "key": "Pragma", "value": "no-cache" },
+            { "key": "Expires", "value": "0" }
+          ]
+        },
+        {
+          "source": "/",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+            { "key": "Pragma", "value": "no-cache" },
+            { "key": "Expires", "value": "0" }
+          ]
+        },
+        {
+          "source": "/flutter_bootstrap.js",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+            { "key": "Pragma", "value": "no-cache" },
+            { "key": "Expires", "value": "0" },
+            { "key": "Content-Type", "value": "application/javascript; charset=utf-8" }
+          ]
+        },
+        {
+          "source": "/loja/flutter_bootstrap.js",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+            { "key": "Pragma", "value": "no-cache" },
+            { "key": "Expires", "value": "0" },
+            { "key": "Content-Type", "value": "application/javascript; charset=utf-8" }
+          ]
+        },
+        {
+          "source": "/flutter.js",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+            { "key": "Pragma", "value": "no-cache" },
+            { "key": "Expires", "value": "0" },
+            { "key": "Content-Type", "value": "application/javascript; charset=utf-8" }
+          ]
+        },
+        {
+          "source": "/loja/flutter.js",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+            { "key": "Pragma", "value": "no-cache" },
+            { "key": "Expires", "value": "0" },
+            { "key": "Content-Type", "value": "application/javascript; charset=utf-8" }
+          ]
+        },
+        {
+          "source": "/main.dart.js",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, max-age=0, must-revalidate" },
+            { "key": "Pragma", "value": "no-cache" },
+            { "key": "Content-Type", "value": "application/javascript; charset=utf-8" }
+          ]
+        },
+        {
+          "source": "/loja/main.dart.js",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, max-age=0, must-revalidate" },
+            { "key": "Pragma", "value": "no-cache" },
+            { "key": "Content-Type", "value": "application/javascript; charset=utf-8" }
+          ]
+        },
+        {
+          "source": "/flutter_service_worker.js",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+            { "key": "Pragma", "value": "no-cache" },
+            { "key": "Expires", "value": "0" },
+            { "key": "Content-Type", "value": "application/javascript; charset=utf-8" }
+          ]
+        },
+        {
+          "source": "/loja/flutter_service_worker.js",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+            { "key": "Pragma", "value": "no-cache" },
+            { "key": "Expires", "value": "0" },
+            { "key": "Content-Type", "value": "application/javascript; charset=utf-8" }
+          ]
+        },
+        {
+          "source": "/version.json",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+            { "key": "Pragma", "value": "no-cache" },
+            { "key": "Expires", "value": "0" },
+            { "key": "Content-Type", "value": "application/json; charset=utf-8" }
+          ]
+        },
+        {
+          "source": "/loja/version.json",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+            { "key": "Pragma", "value": "no-cache" },
+            { "key": "Expires", "value": "0" },
+            { "key": "Content-Type", "value": "application/json; charset=utf-8" }
+          ]
+        },
+        {
+          "source": "/manifest.json",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+            { "key": "Pragma", "value": "no-cache" },
+            { "key": "Expires", "value": "0" },
+            { "key": "Content-Type", "value": "application/manifest+json; charset=utf-8" }
+          ]
+        },
+        {
+          "source": "/assets/**",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, max-age=0, must-revalidate" },
+            { "key": "Pragma", "value": "no-cache" }
+          ]
+        },
+        {
+          "source": "/canvaskit/**",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, max-age=0, must-revalidate" },
+            { "key": "Pragma", "value": "no-cache" }
+          ]
+        },
+        {
+          "source": "/icons/**",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache, max-age=0, must-revalidate" },
+            { "key": "Pragma", "value": "no-cache" }
+          ]
+        },
+        {
+          "source": "**",
+          "headers": [
+            { "key": "Cross-Origin-Opener-Policy", "value": "same-origin-allow-popups" }
+          ]
+        }
+      ],
+      "rewrites": [
+        { "source": "/privacidade", "destination": "/privacidade.html" },
+        { "source": "/modelos-importacao", "destination": "/modelos-importacao.html" },
+        { "source": "/modelos-importacao/", "destination": "/modelos-importacao.html" },
+        { "source": "/mp-oauth", "function": { "functionId": "mpOAuthInit", "region": "southamerica-east1" } },
+        { "source": "/api/mp/oauth/callback", "function": { "functionId": "mpOAuthExchangeCode", "region": "southamerica-east1" } },
+        { "source": "/c/**", "function": { "functionId": "redirectCatalogo", "region": "southamerica-east1" } },
+        { "source": "/loja/flutter_service_worker.js", "destination": "/flutter_service_worker.js" },
+        { "source": "/loja/flutter_bootstrap.js", "destination": "/flutter_bootstrap.js" },
+        { "source": "/loja/main.dart.js", "destination": "/main.dart.js" },
+        { "source": "/loja/version.json", "destination": "/version.json" },
+        { "source": "/loja/flutter.js", "destination": "/flutter.js" },
+        { "source": "/loja/**", "function": { "functionId": "catalogSocialMeta", "region": "southamerica-east1" } },
+        { "source": "**", "destination": "/index.html" }
+      ]
+    }
+  ]
+}
+

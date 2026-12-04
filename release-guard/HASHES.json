@@ -1,0 +1,36 @@
+{
+    "persistedAtUtc":  "2026-12-03T16:49:23.9044072Z",
+    "sourceTemp":  "C:\\Users\\Pichau\\AppData\\Local\\Temp\\mp-p0-release-guard-20261203",
+    "destination":  "C:\\Users\\Pichau\\AppData\\Local\\Temp\\masterpalm-estoque-catalogo-b1d92f7\\release-guard",
+    "initialCopyPreserved":  true,
+    "postIntegrationNote":  "SafeHostingDeploy.ps1 + RELEASE_GUARD.md + POST_DEPLOY_MONITORING.md adapted for permanent paths; core ReleaseGuard.ps1/RunGuardValidation.ps1/manifest/EMERGENCY unchanged from approved copy.",
+    "initialApprovedSha256":  {
+                                  "docs\\POST_DEPLOY_MONITORING.md":  "a63f4954c79b5de285bd6714e3583b6c6ce96d113cf075ea8fac4a2f3db45ec5",
+                                  "tools\\RunGuardValidation.ps1":  "c41307d0799a851436b8f4fecadf56bbb3fded6bfef45b81fed1cd326bb90f8b",
+                                  "tools\\SafeHostingDeploy.ps1":  "05ee856b243f7539478f19ac1893b0fbd520d1a148c0ab4f593487eac1380302",
+                                  "tools\\ReleaseGuard.ps1":  "45690e4e7279a1f01f35dc950d01cbda90b694d03535e6d92d34c8b7bb79cb80",
+                                  "docs\\RELEASE_GUARD.md":  "293b7c077d4f21fdcba806195f38d4717db83f5893a55ed98cc1f7cc16bb70e1",
+                                  "docs\\EMERGENCY_PROCEDURE.md":  "34d051e21539fc793c721110c36a8240ef6279e4295a94d6c8bcdd81c2310b2a",
+                                  "baseline\\manifest.json":  "ac92119da862238d500f306f99c47998dc8ba0e3bba7677d675c7937d37e82ec"
+                              },
+    "currentSha256":  {
+                          "docs\\POST_DEPLOY_MONITORING.md":  "052b7b2cc085e76095db6127685ae5f2ce8c8b4a36bd181672dc51d0b6fc9d53",
+                          "tools\\RunGuardValidation.ps1":  "c41307d0799a851436b8f4fecadf56bbb3fded6bfef45b81fed1cd326bb90f8b",
+                          "tools\\SafeHostingDeploy.ps1":  "c420d8fc6a1fd097380ab4321612aa27c5495297fd6085968e09687476d10c17",
+                          "tools\\ReleaseGuard.ps1":  "45690e4e7279a1f01f35dc950d01cbda90b694d03535e6d92d34c8b7bb79cb80",
+                          "docs\\RELEASE_GUARD.md":  "6e7905102afd51b77107203918ea07d52c97c9b2035d85d05a5a3ad376fcb0e8",
+                          "docs\\EMERGENCY_PROCEDURE.md":  "34d051e21539fc793c721110c36a8240ef6279e4295a94d6c8bcdd81c2310b2a",
+                          "baseline\\manifest.json":  "ac92119da862238d500f306f99c47998dc8ba0e3bba7677d675c7937d37e82ec"
+                      },
+    "unchangedFromApproved":  [
+                                  "tools\\ReleaseGuard.ps1",
+                                  "tools\\RunGuardValidation.ps1",
+                                  "baseline\\manifest.json",
+                                  "docs\\EMERGENCY_PROCEDURE.md"
+                              ],
+    "adaptedAfterCopy":  [
+                             "tools\\SafeHostingDeploy.ps1",
+                             "docs\\RELEASE_GUARD.md",
+                             "docs\\POST_DEPLOY_MONITORING.md"
+                         ]
+}
