@@ -97,11 +97,11 @@ $wfText = Get-Content $wf -Raw
 $hasReport = $wfText -match '(?m)^\s*name:\s*RELEASE_STATUS_REPORT\s*$'
 $hasReady = $wfText -match '(?m)^\s*name:\s*PRODUCTION_RELEASE_READY\s*$'
 $noLegacyAuthJob = -not ($wfText -match '(?m)^\s*name:\s*HOSTING_DEPLOY_AUTHORIZATION\s*$')
-$reportIf = $wfText -match 'release-status-report:[\s\S]*?if:\s*github\.event_name == ''pull_request'' \|\| github\.event_name == ''push'''
-$readyIf = $wfText -match 'production-release-ready:[\s\S]*?if:\s*github\.event_name == ''workflow_dispatch'''
+$reportIf = $wfText -match "release-status-report:[\s\S]*?github\.event_name == 'pull_request'[\s\S]*?github\.event_name == 'push'"
+$readyIf = $wfText -match "production-release-ready:[\s\S]*?github\.event_name == 'workflow_dispatch'"
 $prForcesNotApproved = ($wfText -match 'PR_CANNOT_APPROVE_RELEASE=true') -and ($wfText -match 'RELEASE_STATUS=NOT_APPROVED')
 $dispatchFails = $wfText -match 'BLOCKED_RELEASE_ATTEMPT_FAILS=true'
-Add-Case 'H_pr_no_false_authorization_check' ($hasReport -and $hasReady -and $noLegacyAuthJob -and $reportIf -and $readyIf -and $prForcesNotApproved -and $dispatchFails) "report=$hasReport readyJob=$hasReady noLegacy=$noLegacyAuthJob"
+Add-Case 'H_pr_no_false_authorization_check' ($hasReport -and $hasReady -and $noLegacyAuthJob -and $reportIf -and $readyIf -and $prForcesNotApproved -and $dispatchFails) "report=$hasReport readyJob=$hasReady noLegacy=$noLegacyAuthJob reportIf=$reportIf readyIf=$readyIf"
 
 # I: Positive simulation — READY only with all PASS + live match + explicit auth; no deploy; approved stays false
 $rI = Invoke-Eval @{

@@ -2,29 +2,34 @@
 # STRUCTURAL_GUARD_VALIDATION SUCCESS must NEVER be read as production release approval.
 # PRODUCTION_RELEASE_READY is the only authorization-attempt check (workflow_dispatch only).
 # Never deploys Hosting/Functions/Rules. No production secrets on pull_request.
+#
+# Required-check design:
+# - pull_request to release/consignment-hosting-restore-consolidated ALWAYS runs
+#   STRUCTURAL_GUARD_VALIDATION (no path filters — required-check safe).
+# - push publishes STRUCTURAL_GUARD_PUSH_DIAGNOSTIC (distinct name — no duplicate required check).
 name: release-guard
 
 on:
   pull_request:
-    paths:
-      - 'release-guard/**'
-      - 'lib/catalog/checkout_attempt_session.dart'
-      - 'lib/utils/limpar_firestore.dart'
-      - 'scripts/deploy*.ps1'
-      - 'scripts/atualizar-tudo.ps1'
-      - 'scripts/build-e-deploy-tudo.ps1'
-      - 'deploy-tudo.ps1'
-      - '.github/workflows/release-guard.yml'
+    # Protected release base: run for EVERY PR into this branch, regardless of paths.
+    branches:
+      - release/consignment-hosting-restore-consolidated
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches:
       - 'release/**'
       - 'chore/release-guard**'
       - 'main'
       - 'master'
+    # Path filters OK on push (not a merge required check). Keeps diagnostic noise down.
     paths:
       - 'release-guard/**'
       - 'lib/catalog/**'
       - 'lib/utils/limpar_firestore.dart'
+      - 'scripts/deploy*.ps1'
+      - 'scripts/atualizar-tudo.ps1'
+      - 'scripts/build-e-deploy-tudo.ps1'
+      - 'deploy-tudo.ps1'
       - '.github/workflows/release-guard.yml'
   workflow_dispatch:
     inputs:
@@ -46,17 +51,21 @@ on:
           - 'true'
 
 concurrency:
-  group: release-guard-${{ github.ref }}
+  group: release-guard-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  # Required merge check name — ONLY on pull_request + workflow_dispatch (never SKIPPED on PR).
+  # Push uses STRUCTURAL_GUARD_PUSH_DIAGNOSTIC below to avoid duplicate same-name checks.
   structural-guard-validation:
     name: STRUCTURAL_GUARD_VALIDATION
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     timeout-minutes: 30
+    # No continue-on-error. No path-based skip. Failure must block merge when required remotely.
     outputs:
       result: ${{ steps.structural.outputs.result }}
     steps:
@@ -67,15 +76,23 @@ jobs:
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
+          $gate = '.\release-guard\tools\RunCiGate.ps1'
+          if (-not (Test-Path $gate)) {
+            Write-Host 'STRUCTURAL_GUARD_VALIDATION=FAILURE'
+            Write-Host 'REASON=RunCiGate.ps1 missing — cannot skip required structural gate'
+            echo "result=BLOCKED" >> $env:GITHUB_OUTPUT
+            exit 2
+          }
           Remove-Item Env:MASTERPALM_GUARD_GOOD_ARTIFACT -ErrorAction SilentlyContinue
           Remove-Item Env:MASTERPALM_GUARD_BAD_ARTIFACT -ErrorAction SilentlyContinue
           Remove-Item Env:MASTERPALM_GUARD_GOOD_SOURCE -ErrorAction SilentlyContinue
-          & .\release-guard\tools\RunCiGate.ps1
+          & $gate
           if ($LASTEXITCODE -ne 0) {
             echo "result=BLOCKED" >> $env:GITHUB_OUTPUT
+            Write-Host 'STRUCTURAL_GUARD_VALIDATION=FAILURE'
             exit $LASTEXITCODE
           }
-          Write-Host 'STRUCTURAL_GUARD_VALIDATION=PASS'
+          Write-Host 'STRUCTURAL_GUARD_VALIDATION=SUCCESS'
           Write-Host 'PRODUCTION_RELEASE_APPROVED=false'
           Write-Host 'PRODUCTION_RELEASE_READY=false'
           echo "result=PASS" >> $env:GITHUB_OUTPUT
@@ -87,9 +104,52 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # Push-only diagnostic twin — MUST NOT share the required check name.
+  structural-guard-push-diagnostic:
+    name: STRUCTURAL_GUARD_PUSH_DIAGNOSTIC
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      result: ${{ steps.structural.outputs.result }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Structural fixtures gate (push diagnostic)
+        id: structural
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $gate = '.\release-guard\tools\RunCiGate.ps1'
+          if (-not (Test-Path $gate)) {
+            Write-Host 'STRUCTURAL_GUARD_PUSH_DIAGNOSTIC=FAILURE'
+            echo "result=BLOCKED" >> $env:GITHUB_OUTPUT
+            exit 2
+          }
+          Remove-Item Env:MASTERPALM_GUARD_GOOD_ARTIFACT -ErrorAction SilentlyContinue
+          Remove-Item Env:MASTERPALM_GUARD_BAD_ARTIFACT -ErrorAction SilentlyContinue
+          Remove-Item Env:MASTERPALM_GUARD_GOOD_SOURCE -ErrorAction SilentlyContinue
+          & $gate
+          if ($LASTEXITCODE -ne 0) {
+            echo "result=BLOCKED" >> $env:GITHUB_OUTPUT
+            exit $LASTEXITCODE
+          }
+          Write-Host 'STRUCTURAL_GUARD_PUSH_DIAGNOSTIC=SUCCESS'
+          Write-Host 'PRODUCTION_RELEASE_APPROVED=false'
+          echo "result=PASS" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: structural-guard-push-diagnostic-evidence
+          path: release-guard/evidence/ci-gate/
+          if-no-files-found: warn
+          retention-days: 14
+
   flutter-checkout-regression:
     name: FLUTTER_CHECKOUT_REGRESSION
-    needs: structural-guard-validation
+    needs: [structural-guard-validation, structural-guard-push-diagnostic]
+    # Run when either structural predecessor executed (the other is skipped by event).
+    if: always() && (needs.structural-guard-validation.result == 'success' || needs.structural-guard-validation.result == 'failure' || needs.structural-guard-push-diagnostic.result == 'success' || needs.structural-guard-push-diagnostic.result == 'failure')
     runs-on: windows-latest
     timeout-minutes: 45
     # PR/push: diagnostic only (continue-on-error). workflow_dispatch: hard fail.
@@ -126,7 +186,8 @@ jobs:
 
   production-artifact-validation:
     name: PRODUCTION_ARTIFACT_VALIDATION
-    needs: structural-guard-validation
+    needs: [structural-guard-validation, structural-guard-push-diagnostic]
+    if: always() && (needs.structural-guard-validation.result == 'success' || needs.structural-guard-validation.result == 'failure' || needs.structural-guard-push-diagnostic.result == 'success' || needs.structural-guard-push-diagnostic.result == 'failure')
     runs-on: windows-latest
     timeout-minutes: 45
     continue-on-error: ${{ github.event_name != 'workflow_dispatch' }}
@@ -170,9 +231,10 @@ jobs:
   # Do NOT require this check for merge. Do NOT confuse with PRODUCTION_RELEASE_READY.
   release-status-report:
     name: RELEASE_STATUS_REPORT
-    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'push')
     needs:
       - structural-guard-validation
+      - structural-guard-push-diagnostic
       - flutter-checkout-regression
       - production-artifact-validation
     runs-on: windows-latest
@@ -192,7 +254,7 @@ jobs:
       - name: Report release status (PR/push cannot approve release)
         shell: pwsh
         env:
-          STRUCTURAL: ${{ needs.structural-guard-validation.outputs.result }}
+          STRUCTURAL: ${{ needs.structural-guard-validation.outputs.result || needs.structural-guard-push-diagnostic.outputs.result }}
           FLUTTER: ${{ needs.flutter-checkout-regression.outputs.result }}
           PROD: ${{ needs.production-artifact-validation.outputs.result }}
           LIVE_SHA: ${{ steps.live.outputs.sha }}
@@ -209,7 +271,6 @@ jobs:
             -LiveMainSha256 $env:LIVE_SHA `
             -ProjectId 'masterpalm-58c46' `
             -HostingSite 'masterpalm-58c46'
-          # Force unambiguous PR/push posture regardless of evaluator exit:
           Write-Host 'RELEASE_STATUS=NOT_APPROVED'
           Write-Host 'PRODUCTION_RELEASE_READY=false'
           Write-Host 'PRODUCTION_RELEASE_APPROVED=false'
@@ -217,8 +278,6 @@ jobs:
           Write-Host 'DEPLOY_EXECUTED=false'
           Write-Host 'NO_AUTOMATIC_DEPLOY=true'
           Write-Host 'NOTE: RELEASE_STATUS_REPORT SUCCESS means diagnostic report only — not publication approval.'
-          # Always exit 0 so this check cannot be mistaken for a failing merge gate;
-          # it must never appear as a green "authorization" job either (name is REPORT).
           exit 0
       - uses: actions/upload-artifact@v4
         if: always()
@@ -229,9 +288,10 @@ jobs:
           retention-days: 14
 
   # workflow_dispatch only: real authorization attempt. FAIL when blocked. Never deploys.
+  # always() so upstream structural FAILURE does not SKIP this job (skipped ≠ fail-closed).
   production-release-ready:
     name: PRODUCTION_RELEASE_READY
-    if: github.event_name == 'workflow_dispatch'
+    if: always() && github.event_name == 'workflow_dispatch'
     needs:
       - structural-guard-validation
       - flutter-checkout-regression
