@@ -1,5 +1,6 @@
 # MasterPalm Release Guard — separated evidence gates.
-# Structural SUCCESS must NEVER be interpreted as production release approval.
+# STRUCTURAL_GUARD_VALIDATION SUCCESS must NEVER be read as production release approval.
+# PRODUCTION_RELEASE_READY is the only authorization-attempt check (workflow_dispatch only).
 # Never deploys Hosting/Functions/Rules. No production secrets on pull_request.
 name: release-guard
 
@@ -76,6 +77,7 @@ jobs:
           }
           Write-Host 'STRUCTURAL_GUARD_VALIDATION=PASS'
           Write-Host 'PRODUCTION_RELEASE_APPROVED=false'
+          Write-Host 'PRODUCTION_RELEASE_READY=false'
           echo "result=PASS" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v4
         if: always()
@@ -90,8 +92,8 @@ jobs:
     needs: structural-guard-validation
     runs-on: windows-latest
     timeout-minutes: 45
-    # On PR/push: record BLOCKED if Flutter env missing (not PASS). continue-on-error keeps tooling mergeable;
-    # release authorization job still treats non-PASS as blocking release.
+    # PR/push: diagnostic only (continue-on-error). workflow_dispatch: hard fail.
+    # Never treat SKIP/BLOCKED as PASS. Not a merge-approval substitute for STRUCTURAL.
     continue-on-error: ${{ github.event_name != 'workflow_dispatch' }}
     outputs:
       result: ${{ steps.flutter.outputs.result }}
@@ -110,6 +112,7 @@ jobs:
             echo "result=BLOCKED" >> $env:GITHUB_OUTPUT
             Write-Host 'FLUTTER_CHECKOUT_REGRESSION=BLOCKED'
             Write-Host 'SKIPPED_OR_MISSING_CANNOT_APPROVE_RELEASE=true'
+            Write-Host 'PRODUCTION_RELEASE_READY=false'
             exit 2
           }
           echo "result=PASS" >> $env:GITHUB_OUTPUT
@@ -151,6 +154,7 @@ jobs:
             echo "result=BLOCKED" >> $env:GITHUB_OUTPUT
             Write-Host 'PRODUCTION_ARTIFACT_VALIDATION=BLOCKED'
             Write-Host 'FIXTURES_CANNOT_APPROVE_RELEASE=true'
+            Write-Host 'PRODUCTION_RELEASE_READY=false'
             exit 2
           }
           echo "result=PASS" >> $env:GITHUB_OUTPUT
@@ -162,15 +166,17 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  hosting-deploy-authorization:
-    name: HOSTING_DEPLOY_AUTHORIZATION
+  # PR/push only: diagnostic report. SUCCESS means "status reported", NEVER release approval.
+  # Do NOT require this check for merge. Do NOT confuse with PRODUCTION_RELEASE_READY.
+  release-status-report:
+    name: RELEASE_STATUS_REPORT
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     needs:
       - structural-guard-validation
       - flutter-checkout-regression
       - production-artifact-validation
     runs-on: windows-latest
     timeout-minutes: 20
-    # Always evaluate; never deploy. Fail closed for release readiness.
     steps:
       - uses: actions/checkout@v4
       - name: Public live baseline (no secrets)
@@ -183,7 +189,69 @@ jobs:
           $sha = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
           echo "sha=$sha" >> $env:GITHUB_OUTPUT
           Write-Host "LIVE_SHA=$sha"
-      - name: Evaluate release authorization (no deploy)
+      - name: Report release status (PR/push cannot approve release)
+        shell: pwsh
+        env:
+          STRUCTURAL: ${{ needs.structural-guard-validation.outputs.result }}
+          FLUTTER: ${{ needs.flutter-checkout-regression.outputs.result }}
+          PROD: ${{ needs.production-artifact-validation.outputs.result }}
+          LIVE_SHA: ${{ steps.live.outputs.sha }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Continue'
+          $st = if ($env:STRUCTURAL) { $env:STRUCTURAL } else { 'BLOCKED' }
+          $fl = if ($env:FLUTTER) { $env:FLUTTER } else { 'BLOCKED' }
+          $pr = if ($env:PROD) { $env:PROD } else { 'BLOCKED' }
+          & .\release-guard\tools\EvaluateReleaseAuthorization.ps1 `
+            -StructuralResult $st `
+            -FlutterCheckoutResult $fl `
+            -ProductionArtifactResult $pr `
+            -LiveMainSha256 $env:LIVE_SHA `
+            -ProjectId 'masterpalm-58c46' `
+            -HostingSite 'masterpalm-58c46'
+          # Force unambiguous PR/push posture regardless of evaluator exit:
+          Write-Host 'RELEASE_STATUS=NOT_APPROVED'
+          Write-Host 'PRODUCTION_RELEASE_READY=false'
+          Write-Host 'PRODUCTION_RELEASE_APPROVED=false'
+          Write-Host 'PR_CANNOT_APPROVE_RELEASE=true'
+          Write-Host 'DEPLOY_EXECUTED=false'
+          Write-Host 'NO_AUTOMATIC_DEPLOY=true'
+          Write-Host 'NOTE: RELEASE_STATUS_REPORT SUCCESS means diagnostic report only — not publication approval.'
+          # Always exit 0 so this check cannot be mistaken for a failing merge gate;
+          # it must never appear as a green "authorization" job either (name is REPORT).
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-status-report-evidence
+          path: release-guard/evidence/release-auth/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # workflow_dispatch only: real authorization attempt. FAIL when blocked. Never deploys.
+  production-release-ready:
+    name: PRODUCTION_RELEASE_READY
+    if: github.event_name == 'workflow_dispatch'
+    needs:
+      - structural-guard-validation
+      - flutter-checkout-regression
+      - production-artifact-validation
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Public live baseline (no secrets)
+        id: live
+        shell: pwsh
+        run: |
+          $url = 'https://app.mastepalm.com.br/main.dart.js'
+          $tmp = Join-Path $env:RUNNER_TEMP 'live-main.dart.js'
+          Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
+          $sha = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
+          echo "sha=$sha" >> $env:GITHUB_OUTPUT
+          Write-Host "LIVE_SHA=$sha"
+      - name: Evaluate production release readiness (fail-closed, no deploy)
+        id: ready
         shell: pwsh
         env:
           STRUCTURAL: ${{ needs.structural-guard-validation.outputs.result }}
@@ -195,7 +263,6 @@ jobs:
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
-          # Missing job outputs (continue-on-error failures) => BLOCKED, never PASS
           $st = if ($env:STRUCTURAL) { $env:STRUCTURAL } else { 'BLOCKED' }
           $fl = if ($env:FLUTTER) { $env:FLUTTER } else { 'BLOCKED' }
           $pr = if ($env:PROD) { $env:PROD } else { 'BLOCKED' }
@@ -212,22 +279,23 @@ jobs:
           if ($art) { $args.ArtifactDir = $art }
           if ($auth) { $args.ExplicitOperatorAuthorization = $true }
           & .\release-guard\tools\EvaluateReleaseAuthorization.ps1 @args
-          $code = $LASTEXITCODE
+          $code = [int]$LASTEXITCODE
           Write-Host 'DEPLOY_EXECUTED=false'
           Write-Host 'NO_AUTOMATIC_DEPLOY=true'
           if ($code -ne 0) {
-            Write-Host 'HOSTING_DEPLOY_AUTHORIZATION=BLOCKED'
-            # On PR/push: do not fail the whole workflow solely on release auth (structural already gated).
-            # On workflow_dispatch: fail closed so SUCCESS cannot mean release ready without evidence.
-            if ('${{ github.event_name }}' -eq 'workflow_dispatch') { exit 2 }
-            exit 0
+            Write-Host 'PRODUCTION_RELEASE_READY=false'
+            Write-Host 'RELEASE_STATUS=BLOCKED'
+            Write-Host 'BLOCKED_RELEASE_ATTEMPT_FAILS=true'
+            exit 2
           }
-          Write-Host 'HOSTING_DEPLOY_AUTHORIZATION=READY_FOR_AUTHORIZATION'
-          Write-Host 'NOTE: READY_FOR_AUTHORIZATION is not a deploy; PublishHostingOfficial still required.'
+          Write-Host 'PRODUCTION_RELEASE_READY=true'
+          Write-Host 'RELEASE_STATUS=READY'
+          Write-Host 'NOTE: READY is not a deploy; PublishHostingOfficial still required.'
+          exit 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: release-authorization-evidence
+          name: production-release-ready-evidence
           path: release-guard/evidence/release-auth/
           if-no-files-found: warn
           retention-days: 14
@@ -236,7 +304,7 @@ jobs:
   publish-hosting-manual-placeholder:
     name: Hosting publish placeholder (no deploy)
     if: github.event_name == 'workflow_dispatch'
-    needs: hosting-deploy-authorization
+    needs: production-release-ready
     runs-on: windows-latest
     environment: production-hosting
     steps:
@@ -245,5 +313,6 @@ jobs:
         run: |
           Write-Host 'MANUAL_APPROVAL_REQUIRED=true'
           Write-Host 'DEPLOY_EXECUTED=false'
+          Write-Host 'PRODUCTION_RELEASE_APPROVED=false'
           Write-Host 'Use PublishHostingOfficial.ps1 with explicit task token outside auto CI.'
           exit 0

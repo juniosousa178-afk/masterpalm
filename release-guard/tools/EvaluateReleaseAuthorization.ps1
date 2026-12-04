@@ -1,7 +1,13 @@
 ﻿<#
 .SYNOPSIS
   Aggregates independent Release Guard gates. Never deploys.
-  Fixtures / skipped tests cannot yield PRODUCTION_RELEASE_APPROVED or READY_FOR_AUTHORIZATION.
+
+  Outputs:
+    PRODUCTION_RELEASE_READY=true|false  — only true when ALL gates PASS + explicit auth
+    RELEASE_STATUS=READY|BLOCKED
+    PRODUCTION_RELEASE_APPROVED=false    — never auto-set true here (PublishHostingOfficial only)
+
+  Fixtures / skipped tests cannot yield PRODUCTION_RELEASE_READY=true.
 #>
 [CmdletBinding()]
 param(
@@ -71,32 +77,42 @@ $expectedLive = ''
 if (Test-Path $manifestPath) {
   $expectedLive = [string](Get-Content $manifestPath -Raw | ConvertFrom-Json).protectedBaseline.mainDartJsSha256
 }
+$liveBaselineMatch = $false
 if (-not $LiveMainSha256) {
   $blocks.Add('LIVE_BASELINE_REQUIRED')
 } elseif ($expectedLive -and ($LiveMainSha256.ToLower() -ne $expectedLive.ToLower())) {
   $blocks.Add("LIVE_BASELINE_DRIFT live=$LiveMainSha256 expected=$expectedLive")
 } elseif ($LiveMainSha256) {
+  $liveBaselineMatch = $true
   $notes.Add("LIVE_BASELINE_MATCH=$LiveMainSha256")
 }
 
 if ($ApprovedMainSha256 -and $LiveMainSha256 -and ($ApprovedMainSha256.ToLower() -ne $LiveMainSha256.ToLower())) {
-  # Candidate may differ from live during intentional upgrade; still require live match to baseline unless both align with approved candidate + explicit auth.
   $notes.Add('CANDIDATE_SHA_DIFFERS_FROM_LIVE — deploy still requires human auth + production gate PASS')
 }
 
 $ready = ($blocks.Count -eq 0)
-$releaseStatus = if ($ready) { 'READY_FOR_AUTHORIZATION' } else { 'BLOCKED' }
-$productionApproved = $false  # Never auto-approve production release from this evaluator alone
+$releaseStatus = if ($ready) { 'READY' } else { 'BLOCKED' }
+$productionReleaseReady = [bool]$ready
+# Never auto-approve a production publish from this evaluator alone.
+$productionApproved = $false
 
-Write-Host "HOSTING_DEPLOY_AUTHORIZATION=$releaseStatus"
+Write-Host "RELEASE_STATUS=$releaseStatus"
+Write-Host "PRODUCTION_RELEASE_READY=$productionReleaseReady"
+Write-Host "LIVE_BASELINE_MATCH=$liveBaselineMatch"
 Write-Host "PRODUCTION_RELEASE_APPROVED=$productionApproved"
 Write-Host "DEPLOY_EXECUTED=false"
+# Legacy alias (must not be treated as GitHub check name on PR)
+Write-Host "HOSTING_DEPLOY_AUTHORIZATION=$(if ($ready) { 'READY_FOR_AUTHORIZATION' } else { 'BLOCKED' })"
 
 $report = [ordered]@{
   structuralGuardValidation = $StructuralResult
   flutterCheckoutRegression = $FlutterCheckoutResult
   productionArtifactValidation = $ProductionArtifactResult
-  hostingDeployAuthorization = $releaseStatus
+  releaseStatus = $releaseStatus
+  productionReleaseReady = $productionReleaseReady
+  liveBaselineMatch = $liveBaselineMatch
+  hostingDeployAuthorization = $(if ($ready) { 'READY_FOR_AUTHORIZATION' } else { 'BLOCKED' })
   productionReleaseApproved = $productionApproved
   deployExecuted = $false
   fixturesCannotApproveRelease = $true
@@ -104,6 +120,10 @@ $report = [ordered]@{
   realArtifactRequired = $true
   liveBaselineRequired = $true
   explicitAuthorizationRequired = $true
+  expectedProject = $ExpectedProject
+  expectedHostingSite = $ExpectedHostingSite
+  projectId = $ProjectId
+  hostingSite = $HostingSite
   blocks = @($blocks)
   notes = @($notes)
   checkedAtUtc = (Get-Date).ToUniversalTime().ToString('o')
@@ -114,7 +134,10 @@ $utf8 = New-Object Text.UTF8Encoding $false
 if ($blocks.Count -gt 0) {
   Write-Host 'BLOCKS:'
   $blocks | ForEach-Object { Write-Host " - $_" }
+  Write-Host 'PRODUCTION_RELEASE_READY=false'
   exit 2
 }
-Write-Host 'RELEASE=READY_FOR_AUTHORIZATION'
+Write-Host 'RELEASE_STATUS=READY'
+Write-Host 'PRODUCTION_RELEASE_READY=true'
+Write-Host 'NOTE: READY is not a deploy; PublishHostingOfficial still required. PRODUCTION_RELEASE_APPROVED remains false.'
 exit 0
